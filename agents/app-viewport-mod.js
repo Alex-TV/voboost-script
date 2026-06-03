@@ -81,6 +81,7 @@ function applyAppSettings(activityRecord, displayId) {
         setFieldValue(configAR, 'densityDpi', appConfig.dpi);
         setFieldValue(configAR, 'orientation', 2); // Landscape всегда
         setFieldValue(configAR, 'locale', currentLocale);
+        configAR.locale.value = currentLocale;
         configAR.setLocale(currentLocale);
         activityRecord.onConfigurationChanged(configAR);
 
