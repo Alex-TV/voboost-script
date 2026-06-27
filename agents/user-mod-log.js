@@ -20,6 +20,7 @@ export const INFO = {
     DIRECT_ACCOUNT_CREATION: 'Creating account via AfterLoginUtil:',
     ACCOUNT_INFO_RESTORED: 'Account info restored for user:',
     LOGIN_TOKEN_RESTORED: 'Login token restored for user:',
+    LOGIN_SUCCESS: 'Login success triggered for user:',
     DEFAULT_USER_LOADED: 'Default user data loaded:',
     DEFAULT_USER_SAVED: 'Default user saved:',
     FILE_USER_LOADED: 'User loaded from file:',
@@ -53,6 +54,10 @@ export const INFO = {
     CONTEXT_UNAVAILABLE: 'Context not available',
     REGISTER_CLASS_FALLBACK_USED: 'registerClass fallback used:',
     REGISTER_CLASS_FAILED: 'registerClass failed:',
+    EMULATING_QR: 'Emulating QR code scan for user: ',
+    USER_CREATED_FROM_FILE: '',
+    TENNET_PASSWORD_LOGIN: 'Tencent password login attempt:',
+    TENCENT_PASSWORD_LOGIN_SUCCESS: 'Tencent password login success:',
 };
 
 export const DEBUG = {
@@ -71,6 +76,8 @@ export const DEBUG = {
     CALLBACK_SUCCESS: 'Callback success:',
     CALLBACK_FAILURE: 'Callback failure:',
     REST_CALLBACK_CREATED: 'RestCallback created for:',
+    TENCENT_PASSWORD_BEFORE_CALLBACK: 'Before callback success call:',
+    TENCENT_PASSWORD_AFTER_CALLBACK: 'After callback success returned:',
     BROADCAST_COMMAND_RECEIVED: 'Broadcast command received:',
     BROADCAST_EXTRA_LOADED: 'Broadcast extra loaded:',
     BROADCAST_COMMAND_UNKNOWN: 'Unknown broadcast command:',
@@ -115,6 +122,14 @@ export const DEBUG = {
     CONFIG_DEFAULT_NOT_AVAILABLE: 'Config not available:',
     NO_CONFIG_AVAILABLE: 'No config available',
     SCHEDULE_MAIN_THREAD_SKIPPED: 'scheduleOnMainThread skipped:',
+    TOKEN_GENERATED: '',
+    ROOM_DB_CHECK_FAILED: '',
+    REFRESH_TOKEN_UTILS: '',
+    ACCOUNT_INFO_FAILED: '',
+    SETTINGS_NO_CURRENT_USER: '',
+    CURRENT_ACCOUNT: '',
+    DIRECT_ACCOUNT_CREATION: '',
+    TENCENT_LOGIN_RESULT_FAILED: 'Failed to create TencentLoginResult',
 };
 
 export const ERROR = {
@@ -149,4 +164,9 @@ export const ERROR = {
     CONTEXT_UNAVAILABLE: 'Context not available',
     REGISTER_CLASS_FAILED: 'registerClass failed:',
     CONFIG_LOAD_FAILED: 'Failed to load config:',
+    REFRESH_TOKEN_UTILS: 'RefreshTokenUtils hook installed',
+    PASSWORD_CHECK: 'Password check hook installed',
+    REST_CALL_BACK_CREATE: 'Failed to create RestCallback: ',
+    TENCENT_PASSWORD_LOGIN_FAILED: 'Tencent password login failed:',
+    TENCENT_LOGIN_RESULT_FAILED: '',
 };

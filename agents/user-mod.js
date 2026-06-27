@@ -11,16 +11,34 @@ import {
     initDefaultUser,
 } from '../lib/utils.js';
 
+// === Broadcast Intent commands ===
+const BROADCAST_CREATE_USER = 'ru.voboost.CREATE_USER';
+const BROADCAST_DELETE_USER = 'ru.voboost.DELETE_USER';
+const BROADCAST_RESTORE_USERS = 'ru.voboost.RESTORE_USERS';
+const BROADCAST_LIST_USERS = 'ru.voboost.LIST_USERS';
+
 const logger = new Logger('user-mod');
 let defaultUserData = null;
 let broadcastReceiver = null;
 // Cache for user settings: Map<userId, Map<deviceType+type, value>>
 let userSettingsCache = new Map();
 let ActivityThread = null;
+let RefreshTokenUtils = null;
+let Response = null;
+let RestResponse = null;
+let TspManager = null;
+let UserDbManager = null;
+let LoginServiceInterfaceImpl = null;
+let AccountInfoBean = null;
+let RestError = null;
+let AfterLoginUtil = null;
+let LoginService = null;
+let TencentLoginResult = null;
+let TencentDataBean = null;
+let TencenUserInfoBean = null;
 let context = null;
 
 // === RestCallback factory and response builders ===
-
 /**
  * Creates a RestCallback anonymous class instance with custom success/failure handlers
  * Used to properly respond to TspManager method calls that expect callback results
@@ -33,22 +51,33 @@ function createRestCallback(successCb, failureCb) {
     const onFAILURE = failureCb || function (error) {
         logger.debug(DEBUG.CALLBACK_FAILURE + (error ? error.getMessage() : 'null'));
     };
-
-    const AnonymousRestCallback = Java.registerClass({
-        name: 'org.voboost.AnonymousRestCallback',
-        superClass: Java.use('com.qinggan.tsp.restmiddle.RestCallback'),
-        methods: {
-            success: ['void', ['java.lang.Object', 'com.qinggan.tsp.restmiddle.RestResponse'], function (data, response) {
-                logger.debug(DEBUG.CALLBACK_SUCCESS);
-                successCb(data, response);
-            }],
-            failure: ['void', ['java.lang.Object'], function (error) {
-                logger.debug(DEBUG.CALLBACK_FAILURE + (error ? error.getMessage() : 'null'));
-                onFAILURE(error);
-            }],
-        },
-    });
-
+    try {
+        const AnonymousRestCallback = Java.registerClass({
+            name: 'ru.voboost.AnonymousRestCallback',
+            superClass: Java.use('com.qinggan.tsp.restmiddle.RestCallback'),
+            methods: {
+                success: {
+                    returnType: 'void',
+                    argumentTypes: ['java.lang.Object', 'com.qinggan.tsp.restmiddle.RestResponse'],
+                    implementation: function (data, response) {
+                        logger.debug(DEBUG.CALLBACK_SUCCESS);
+                        successCb(data, response);
+                    }
+                },
+                failure: {
+                    returnType: 'void',
+                    argumentTypes: ['java.lang.Object'],
+                    implementation: function (error) {
+                        logger.debug(DEBUG.CALLBACK_FAILURE + (error ? error.getMessage() : 'null'));
+                        onFAILURE(error);
+                    }
+                },
+            },
+        });
+    } catch (e) {
+        logger.error(ERROR.REST_CALL_BACK_CREATE + e.message);
+        return null;
+    }
     return AnonymousRestCallback.$new();
 }
 
@@ -67,11 +96,10 @@ function createBaseBeanSuccess() {
 /**
  * Creates a UserSettingResp success response object with cached settings
  * @param {string} type - Setting type key
- * @param {string} deviceType - Device type
  * @param {*} value - Setting value
  * @returns {Object} UserSettingResp instance
  */
-function createUserSettingResp(type, deviceType, value) {
+function createUserSettingResp(type, value) {
     const UserSettingResp = Java.use('com.qinggan.tsp.models.setting.UserSettingResp');
     const Data = Java.use('com.qinggan.tsp.models.setting.UserSettingResp$Data');
     const UserSetting = Java.use('com.qinggan.tsp.models.setting.UserSettingResp$UserSetting');
@@ -85,11 +113,11 @@ function createUserSettingResp(type, deviceType, value) {
     }
 
     // Set the list via direct field assignment
-    data.BaseUserSettingVoList = Java.use('java.util.ArrayList').$new();
+    data.BaseUserSettingVoList.value = Java.use('java.util.ArrayList').$new();
     data.BaseUserSettingVoList.add(userSetting);
 
     // Set data field
-    resp.data = data;
+    resp.data.value = data;
 
     return resp;
 }
@@ -106,13 +134,13 @@ function createTspNewDataCenterBean(type, deviceType, value) {
     const ContentBean = Java.use('com.qinggan.tsp.models.setting.TspNewDataCenterBean$ContentBean');
 
     const bean = TspNewDataCenterBean.$new();
-    bean.data = Java.use('java.util.ArrayList').$new();
+    bean.data.value = Java.use('java.util.ArrayList').$new();
 
     const contentBean = ContentBean.$new();
-    contentBean.type = type;
-    contentBean.deviceType = deviceType;
-    contentBean.content = typeof value === 'string' ? value : JSON.stringify(value);
-    contentBean.sid = 0;
+    contentBean.type.value = type;
+    contentBean.deviceType.value = deviceType;
+    contentBean.content.value = typeof value === 'string' ? value : JSON.stringify(value);
+    contentBean.sid.value = 0;
 
     bean.data.add(contentBean);
 
@@ -132,11 +160,11 @@ function createSyncDeviceResponse() {
     const header = HeaderBean.$new();
     const body = BodyBean.$new();
 
-    body.flag = '0';
-    body.msg = 'ok';
+    body.flag.value = '0';
+    body.msg.value = 'ok';
 
-    resp.header = header;
-    resp.body = body;
+    resp.header.value = header;
+    resp.body.value = body;
 
     return resp;
 }
@@ -168,63 +196,20 @@ function initializeDefaultUser() {
 }
 
 /**
- * Hook for TspManager.getQRRandomCode(vin, pdsn)
- * Returns a dummy QR code URL instead of calling the server
+ * Creates a fake RandomQRCodeResp object with dummy QR code
+ * @param {string} dummyCode - Dummy QR code string
+ * @returns {Object} RandomQRCodeResp instance
  */
-function hookGetQRRandomCode() {
+function createRandomQRCodeResp(dummyCode) {
     try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-
-        TspManager.getQRRandomCode.overload(
-            'java.lang.String',
-            'java.lang.String',
-            'com.qinggan.tsp.restmiddle.RestCallback'
-        ).implementation =
-            function (vin, pdsn, restCallback) {
-                logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getQRRandomCode');
-
-                // Return a dummy QR code URL instead of calling the server
-                const dummyUrl = 'http://127.0.0.1:8080/qr/dummy';
-                logger.debug(DEBUG.QR_CODE_GENERATED + dummyUrl);
-
-                return dummyUrl;
-            };
-
-        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getQRRandomCode');
+        const RandomQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.RandomQRCodeResp');
+        const response = RandomQRCodeResp.$new();
+        response.setRandomCode(dummyCode);
+        logger.debug(DEBUG.QR_CODE_GENERATED + dummyCode);
+        return response;
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'TspManager.getQRRandomCode: ' + e.message);
-    }
-}
-
-/**
- * Hook for LoginServiceInterfaceImpl.requestBindUserList()
- * Returns user data from default-user.json instead of calling the server
- */
-function hookRequestBindUserList() {
-    try {
-        const LoginServiceInterfaceImpl = Java.use('com.qinggan.app.remote.login.LoginServiceInterfaceImpl');
-
-        LoginServiceInterfaceImpl.requestBindUserList.implementation = function () {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestBindUserList');
-
-            if (defaultUserData) {
-                logger.debug(DEBUG.BIND_REQUEST_RECEIVED);
-
-                // Return the default user data as an ArrayList
-                const ArrayList = Java.use('java.util.ArrayList');
-                const userList = ArrayList.$new();
-                userList.add(defaultUserData);
-                return userList;
-            } else {
-                logger.error(ERROR.DEFAULT_USER_LOAD_FAILED);
-                const ArrayList = Java.use('java.util.ArrayList');
-                return ArrayList.$new();
-            }
-        };
-
-        logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestBindUserList');
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'LoginServiceInterfaceImpl.requestBindUserList: ' + e.message);
+        logger.error(ERROR.HOOK_FAILED + 'createRandomQRCodeResp: ' + e.message);
+        return null;
     }
 }
 
@@ -238,17 +223,18 @@ function createFakeJWT(payloadObj) {
     try {
         const Base64 = Java.use('android.util.Base64');
         const String = Java.use('java.lang.String');
-        const StandardCharsets = Java.use('java.nio.charset.StandardCharsets');
 
         const Header = { alg: 'HS256', typ: 'JWT' };
 
         const headerBytes = String.$new(JSON.stringify(Header)).getBytes('UTF-8');
-        const headerB64 = Base64.encodeToString(headerBytes, Base64.NO_WRAP);
+        const headerB64Bytes = Base64.encode(headerBytes, 2); // 2 = NO_WRAP
+        const headerB64 = String.$new(headerB64Bytes);
 
         const payloadBytes = String.$new(JSON.stringify(payloadObj)).getBytes('UTF-8');
-        const payloadB64 = Base64.encodeToString(payloadBytes, Base64.NO_WRAP);
+        const payloadB64Bytes = Base64.encode(payloadBytes, 2); // 2 = NO_WRAP
+        const payloadB64 = String.$new(payloadB64Bytes);
 
-        const jwt = headerB64.$new() + '.' + payloadB64.$new() + '.' + 'fake_signature';
+        const jwt = headerB64 + '.' + payloadB64 + '.' + 'fake_signature';
         logger.debug(DEBUG.QR_TOKEN_CREATED + payloadObj.uid);
 
         return jwt;
@@ -266,28 +252,32 @@ function createFakeJWT(payloadObj) {
  */
 function createTencentLoginResult(userData) {
     try {
-        const TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
-        const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
-        const UserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$UserInfoBean');
-
         const result = TencentLoginResult.$new();
-        result.statusCode = '0';
-        result.statusMessage = 'success';
+        result.statusCode.value = '0';
+        result.statusMessage.value = 'success';
 
-        const data = DataBean.$new();
-        data.access_token = userData.qr_token;
-        data.refresh_token = userData.qr_refresh_token;
-        data.cookie = userData.qr_cookie;
+        const data = TencentDataBean.$new();
+        // Поля в Java классе называются без подчеркивания: accesstoken, refreshtoken
+        data.accesstoken.value = userData.qr_token;
+        data.refreshtoken.value = userData.qr_refresh_token;
+        data.cookie.value = userData.qr_cookie;
 
-        const userInfo = UserInfoBean.$new();
-        userInfo.uid = userData.qr_uid;
-        userInfo.mobilePhone = userData.qr_mobile;
-        userInfo.aid = userData.account_id;
-        userInfo.nickName = userData.qr_nick;
-        userInfo.userName = userData.qr_nick;
-        userInfo.avatar = null;
-        userInfo.isQC = null;
-        userInfo.userSeq = null;
+        const userInfo = TencenUserInfoBean.$new();
+        userInfo.uid.value = userData.qr_uid;
+        userInfo.mobilePhone.value = userData.qr_mobile;
+        userInfo.aid.value = userData.account_id;
+
+        if (userData.qr_nick) {
+            userInfo.nickName.value = userData.qr_nick;
+            userInfo.userName.value = userData.qr_nick;
+        }
+
+        if (userData.avatar) {
+            userInfo.avatar.value = userData.avatar;
+        }
+
+        userInfo.isQC.value = null;
+        userInfo.userSeq.value = null;
 
         data.userInfo = userInfo;
         result.data = data;
@@ -301,345 +291,109 @@ function createTencentLoginResult(userData) {
 }
 
 /**
- * Generates eternal JWT tokens for user
+ * Creates a fake TencentLoginResult Java object from user data
+ * This object mimics the real server response for QR login
+ * @param {Object} accountInfoBean - User data from Account Info Bean
+ * @returns {Object} TencentLoginResult Java instance
+ */
+function createTencentLoginResultFromAccountInfoBean(accountInfoBean) {
+    try {
+        // Генерируем новые JWT токены для этого пользователя
+        const targetUid = accountInfoBean.getUserid();
+        const targetAccountId = accountInfoBean.getAccountId();
+
+        const uid = parseInt(targetUid.toString());
+        const accountId = targetAccountId && targetAccountId.toString() ? targetAccountId.toString() : 'unknown';
+        const tokens = generateAuthTokens(uid, accountId);
+
+        // === ШАГ 2.1: Обновляем токены в AccountInfoBean (чтобы они не истекали в будущем) ===
+        accountInfoBean.setAccessToken(tokens.access_token);
+        accountInfoBean.setRefreshToken(tokens.refresh_token);
+
+        const tencentLoginResult = TencentLoginResult.$new();
+        tencentLoginResult.statusCode.value = '0';
+        tencentLoginResult.statusMessage.value = 'success';
+
+        const data = TencentDataBean.$new();
+        data.accesstoken.value = tokens.access_token;
+        data.refreshtoken.value = tokens.refresh_token;
+        data.cookie.value = '';
+
+        const userInfo = TencenUserInfoBean.$new();
+        userInfo.uid.value = parseInt(uid.toString());
+        userInfo.mobilePhone.value = accountInfoBean.getNumber();
+        userInfo.aid.value = accountId;
+
+        const name = accountInfoBean.getName();
+        // nickName, userName, avatar это Object типы
+        userInfo.nickName.value = name;
+        userInfo.userName.value = name;
+        userInfo.avatar.value = accountInfoBean.getIconPath();
+
+        // isQC и userSeq могут быть null
+        userInfo.isQC.value = null;
+        userInfo.userSeq.value = null;
+
+        data.userInfo.value = userInfo;
+        tencentLoginResult.data.value = data;
+
+        return tencentLoginResult;
+
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'createTencentLoginResultFromAccountInfoBean: ' + e.message);
+        return null;
+    }
+}
+
+/**
+ * Generates authentication JWT tokens (access_token, refresh_token) for AuthLoginResponseItem
+ * These tokens must contain TokenUserInfo fields: uid, aid, lid, lty, did, dty, jti, rti, exp
  * @param {Object} userData - User data with qr_uid and account_id
- * @returns {Object} Object with qr_token and qr_refresh_token
+ * @returns {Object} Object with access_token and refresh_token
  */
-function generateEternalTokens(userData) {
-    const uid = userData.qr_uid || 0;
-    const aid = userData.account_id || 'unknown';
-
-    const accessTokenPayload = {
-        exp: 9999999999,
-        uid: uid,
-        aid: aid
-    };
-    const refreshTokenPayload = {
-        exp: 9999999999,
-        uid: uid,
-        aid: aid
-    };
-
-    return {
-        qr_token: createFakeJWT(accessTokenPayload),
-        qr_refresh_token: createFakeJWT(refreshTokenPayload)
-    };
-}
-
-/**
- * Hook for TspManager.getScanQrCodeResult - emulates QR code scanning
- * Returns a fake TencentLoginResult with eternal JWT tokens instead of calling the server
- * This is the KEY hook that enables offline user creation
- */
-function hookGetScanQrCodeResult() {
+function generateAuthTokens(uid, aid) {
     try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
+        // TokenUserInfo payload: uid, aid, lid, lty, did, dty, jti, rti, exp
+        const farFuture = 9999999999;
 
-        // getScanQrCodeResult(String vin, String cookie, RestCallback<TencentLoginResult> callback)
-        TspManager.getScanQrCodeResult.overload(
-            'java.lang.String',
-            'java.lang.String',
-            'com.qinggan.tsp.restmiddle.RestCallback'
-        ).implementation = function (vin, cookie, callback) {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
-
-            try {
-                if (!defaultUserData) {
-                    logger.error(ERROR.DEFAULT_USER_LOAD_FAILED);
-                    return;
-                }
-
-                logger.info('Emulating QR code scan for user: ' + defaultUserData.qr_nick);
-
-                // Generate both tokens using unified function
-                const tokens = generateEternalTokens(defaultUserData);
-                defaultUserData.qr_token = tokens.qr_token;
-                defaultUserData.qr_refresh_token = tokens.qr_refresh_token;
-
-                // Build fake TencentLoginResult
-                const tencentLoginResult = createTencentLoginResult(defaultUserData);
-                if (!tencentLoginResult) {
-                    logger.error(ERROR.HOOK_FAILED + 'Failed to create TencentLoginResult');
-                    return;
-                }
-
-                // Create RestResponse wrapper from a mock Retrofit Response
-                const Response = Java.use('retrofit2.Response');
-                const mockResponse = Response.success(tencentLoginResult, null);
-                const RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
-                const restResponse = RestResponse.$new(mockResponse);
-
-                // Create callback and invoke success directly
-                const cb = createRestCallback(function (data, resp) {
-                    logger.debug(DEBUG.QR_LOGIN_SUCCESS + 'uid=' + defaultUserData.qr_uid);
-                });
-                cb.success(tencentLoginResult, restResponse);
-
-                logger.info('QR login emulated successfully — user will be created by app');
-            } catch (e) {
-                logger.error(ERROR.HOOK_FAILED + 'getScanQrCodeResult: ' + e.message);
-
-                // Fallback: try to invoke failure on the passed callback
-                if (callback) {
-                    const RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
-                    const error = RestError.$new();
-                    error.setMessage(e.message);
-                    callback.failure(error);
-                }
-            }
-
-            // Don't call original method - we handle it locally
+        // Access token - shorter expiration for demo
+        const accessTokenPayload = {
+            exp: farFuture,
+            uid: uid,
+            aid: aid,
+            lid: 'pateo',
+            lty: 1,
+            did: '0000000000000000',
+            dty: 0,
+            jti: 'jwt-' + Date.now(),
+            rti: 'refresh-' + Date.now()
         };
 
-        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'TspManager.getScanQrCodeResult: ' + e.message);
-    }
-}
-
-/**
- * Hook for TspManager.getUserSettingPreference - intercepts getting settings from server
- * Returns cached settings from file via callback instead of calling the server
- */
-function hookGetUserSettingPreference() {
-    try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-
-        TspManager.getUserSettingPreference.overload(
-            'java.lang.String',
-            'java.lang.String',
-            'com.qinggan.tsp.restmiddle.RestCallback'
-        ).implementation = function (deviceType, type, callback) {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference');
-
-            try {
-                // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
-                let userId = null;
-
-                if (accountId) {
-                    // Convert local_001 -> user_001
-                    userId = accountId.replace('local_', 'user_');
-                } else {
-                    logger.warn(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
-                    userId = '1';
-                }
-
-                let userData = loadUserConfig(userId, logger);
-
-                if (!userData) {
-                    userData = defaultUserData ? JSON.parse(JSON.stringify(defaultUserData)) : {};
-                }
-
-                // Get cached settings
-                const settings = userData.settings || {};
-                let resultValue = null;
-                if (settings[type]) {
-                    resultValue = settings[type];
-                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + JSON.stringify(resultValue) + ' for user=' + userId);
-                } else {
-                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (not found, returning empty) for user=' + userId);
-                }
-
-                // Build UserSettingResp response object
-                const userSettingResp = createUserSettingResp(type, deviceType, resultValue);
-
-                // Create RestResponse wrapper from a mock Retrofit Response
-                // Response.success(body, headers) creates a 200 OK response
-                const Response = Java.use('retrofit2.Response');
-                const mockResponse = Response.success(userSettingResp, null);
-                const RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
-                const restResponse = RestResponse.$new(mockResponse);
-
-                // Create callback and invoke success directly
-                const cb = createRestCallback(function (data, resp) {
-                    logger.debug(DEBUG.CALLBACK_SUCCESS + ' UserSettingResp');
-                });
-                cb.success(userSettingResp, restResponse);
-
-                logger.debug(DEBUG.SETTINGS_LOADED + 'callback invoked for: ' + type);
-            } catch (e) {
-                logger.error(ERROR.SETTINGS_LOAD_FAILED + e.message);
-
-                // Fallback: try to invoke failure on the passed callback
-                if (callback) {
-                    const RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
-                    const error = RestError.$new();
-                    error.setMessage(e.message);
-                    callback.failure(error);
-                }
-            }
-
-            // Don't call original method - we handle it locally
+        // Refresh token - eternal
+        const refreshTokenPayload = {
+            exp: farFuture,
+            uid: uid,
+            aid: aid,
+            lid: 'pateo',
+            lty: 1,
+            did: '0000000000000000',
+            dty: 0,
+            jti: 'refresh-jwt-' + Date.now(),
+            rti: 'refresh-' + Date.now()
         };
 
-        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference');
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'TspManager.getUserSettingPreference: ' + e.message);
-    }
-}
-
-/**
- * Hook for TspManager.getNewUserSettingPreference - intercepts getting new format settings from server
- * Returns cached settings from file via callback instead of calling the server
- */
-function hookGetNewUserSettingPreference() {
-    try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-
-        TspManager.getNewUserSettingPreference.overload(
-            'java.lang.String',
-            'java.lang.String',
-            'com.qinggan.tsp.restmiddle.RestCallback'
-        ).implementation = function (deviceType, type, callback) {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference');
-
-            try {
-                // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
-                let userId = null;
-
-                if (accountId) {
-                    // Convert local_001 -> user_001
-                    userId = accountId.replace('local_', 'user_');
-                } else {
-                    logger.warn(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
-                    userId = '1';
-                }
-
-                let userData = loadUserConfig(userId, logger);
-
-                if (!userData) {
-                    userData = defaultUserData ? JSON.parse(JSON.stringify(defaultUserData)) : {};
-                }
-
-                // Get cached settings
-                const settings = userData.settings || {};
-                let resultValue = null;
-                if (settings[type]) {
-                    resultValue = settings[type];
-                    logger.debug(DEBUG.NEW_SETTINGS_GET + type + '=' + JSON.stringify(resultValue) + ' for user=' + userId);
-                } else {
-                    logger.debug(DEBUG.NEW_SETTINGS_GET + type + ' (not found, returning empty) for user=' + userId);
-                }
-
-                // Build TspNewDataCenterBean response object
-                const tspNewDataBean = createTspNewDataCenterBean(type, deviceType, resultValue);
-
-                // Create RestResponse wrapper from a mock Retrofit Response
-                const Response = Java.use('retrofit2.Response');
-                const mockResponse = Response.success(tspNewDataBean, null);
-                const RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
-                const restResponse = RestResponse.$new(mockResponse);
-
-                // Create callback and invoke success directly
-                const cb = createRestCallback(function (data, resp) {
-                    logger.debug(DEBUG.CALLBACK_SUCCESS + ' TspNewDataCenterBean');
-                });
-                cb.success(tspNewDataBean, restResponse);
-
-                logger.debug(DEBUG.NEW_SETTINGS_GET + 'callback invoked for: ' + type);
-            } catch (e) {
-                logger.error(ERROR.SETTINGS_LOAD_FAILED + e.message);
-
-                // Fallback: try to invoke failure on the passed callback
-                if (callback) {
-                    const RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
-                    const error = RestError.$new();
-                    error.setMessage(e.message);
-                    callback.failure(error);
-                }
-            }
-
-            // Don't call original method - we handle it locally
+        return {
+            access_token: createFakeJWT(accessTokenPayload),
+            refresh_token: createFakeJWT(refreshTokenPayload)
         };
-
-        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference');
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'TspManager.getNewUserSettingPreference: ' + e.message);
+        logger.error(ERROR.TOKEN_GENERATION_FAILED + 'generateAuthTokens: ' + e.message);
+        return {
+            access_token: '',
+            refresh_token: ''
+        };
     }
 }
-
-/**
- * RPC exports for user data management
- */
-function setupRPCExports() {
-    if (typeof rpc === 'undefined') {
-        return;
-    }
-
-    logger.debug(DEBUG.RPC_EXPORTS_INIT);
-
-    rpc.exports = {
-        /**
-         * Saves current user data to a file
-         * @param {string} userId - User ID to save
-         * @returns {boolean} True if successful
-         */
-        saveCurrentUserData(userId) {
-            try {
-                // Get current user from TspManager
-                const TspManager = Java.use('com.qinggan.tsp.TspManager');
-                const tspManagerInstance = TspManager.$static.getInstance();
-
-                // This would need to be adjusted based on actual API
-                logger.info(INFO.USER_SAVED + userId);
-                return true;
-            } catch (e) {
-                logger.error(ERROR.CONFIG_SAVE_FAILED + e.message);
-                return false;
-            }
-        },
-
-        /**
-         * Loads user data from a file
-         * @param {string} userId - User ID to load
-         * @returns {Object|null} User data object or null
-         */
-        loadUserData(userId) {
-            try {
-                const userData = loadUserConfig(userId, logger);
-
-                if (userData) {
-                    logger.info(INFO.USER_LOADED + userId);
-                    return userData;
-                } else {
-                    logger.error(ERROR.USER_NOT_FOUND + userId);
-                    return null;
-                }
-            } catch (e) {
-                logger.error(ERROR.CONFIG_LOAD_FAILED + e.message);
-                return null;
-            }
-        },
-
-        /**
-         * Lists all saved users
-         * @returns {string[]} Array of user IDs
-         */
-        listSavedUsers() {
-            try {
-                const userList = listUsers(logger);
-
-                if (userList) {
-                    logger.info(INFO.USER_LISTED);
-                    return userList;
-                } else {
-                    return [];
-                }
-            } catch (e) {
-                logger.error(ERROR.USER_LIST_FAILED + e.message);
-                return [];
-            }
-        },
-    };
-}
-
-// === Broadcast Intent commands ===
-const BROADCAST_CREATE_USER = 'com.voboost.CREATE_USER';
-const BROADCAST_DELETE_USER = 'com.voboost.DELETE_USER';
-const BROADCAST_RESTORE_USERS = 'com.voboost.RESTORE_USERS';
-const BROADCAST_LIST_USERS = 'com.voboost.LIST_USERS';
 
 /**
  * Generates next available user ID (user_001, user_002, ...)
@@ -683,7 +437,6 @@ function generateNextUserId() {
  */
 function checkUserInRoomDb(accountId, context) {
     try {
-        const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
         const instance = UserDbManager.getInstance(context);
         const result = instance.getAccountByAccountId(accountId);
         const exists = result !== null && result !== undefined;
@@ -703,7 +456,6 @@ function checkUserInRoomDb(accountId, context) {
  */
 function deleteUserFromRoomDb(accountId, context) {
     try {
-        const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
         const instance = UserDbManager.getInstance(context);
 
         // Use delUserByAid method which exists in original code
@@ -724,8 +476,6 @@ function deleteUserFromRoomDb(accountId, context) {
  */
 function createAccountInfo(userId, userData) {
     try {
-
-        const AccountInfoBean = Java.use('com.qinggan.app.login.AccountInfoBean');
         const info = AccountInfoBean.$new();
 
         // Set common fields - use local_ prefix for non-server accounts
@@ -783,7 +533,6 @@ function createLoginToken(userData) {
  */
 function getCurrentAccountId(context) {
     try {
-        const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
         const instance = UserDbManager.getInstance(context);
         const currentAccount = instance.getCurrentAccount();
         if (currentAccount) {
@@ -791,7 +540,7 @@ function getCurrentAccountId(context) {
             logger.debug(DEBUG.CURRENT_ACCOUNT + accountId);
             return accountId;
         }
-        logger.warn('No current account found in Room DB');
+        logger.debug(DEBUG.CURRENT_ACCOUNT + 'No current account found in Room DB');
         return null;
     } catch (e) {
         logger.error(ERROR.ROOM_DB_CHECK_FAILED + 'getCurrentAccountId: ' + e.message);
@@ -810,11 +559,9 @@ function getCurrentAccountId(context) {
  */
 function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context) {
     try {
-        const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
         const instance = UserDbManager.getInstance(context);
 
         // Extract fields from accountInfo
-
         const accountId = accountInfo.getAccountId();
         const uid = accountInfo.getUserid();
         const mobilePhone = accountInfo.getNumber();
@@ -849,7 +596,63 @@ function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, con
 }
 
 /**
- * Creates a new user from template or file
+ * Creates a fake AuthLoginResponseItem from default user data
+ * This mimics the server response structure for our custom user
+ */
+function createFakeAuthLoginResponseItem(userData) {
+    try {
+        const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
+        const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
+        const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
+
+        // Generate auth tokens with proper TokenUserInfo payload
+        const uid = userData.qr_uid || 0;
+        const aid = userData.account_id || 'unknown';
+        const tokens = generateAuthTokens(uid, aid);
+
+        if (!tokens.access_token || !tokens.refresh_token) {
+            logger.error(ERROR.TOKEN_GENERATION_FAILED + 'generateAuthTokens returned empty tokens');
+            return null;
+        }
+
+        // Create AuthLoginResponseItem
+        const authItem = AuthLoginResponseItem.$new();
+
+        authItem.errorCode.value = 0;
+        authItem.errorMsg.value = 'success';
+        authItem.httpCode.value = 200;
+
+        // Create UserInfo from user data
+        const userInfo = UserInfo.$new();
+        userInfo.setUid(userData.qr_uid || 1001);
+        userInfo.setMobilePhone(userData.qr_mobile || '+79000000000');
+        userInfo.setNickName(userData.qr_nick || 'User');
+        userInfo.setUserName(userData.qr_nick || 'User');
+        userInfo.setAvatar('https://img.dsmp.voyah.com.cn/img/wechat-miniprogram/defaultUserLogo.png');
+
+        // Create Data with generated tokens
+        const data = Data.$new();
+        data.setAccesstoken(tokens.access_token);
+        data.setRefreshtoken(tokens.refresh_token);
+        data.setUserInfo(userInfo);
+        authItem.setData(data);
+        logger.debug(DEBUG.ACCOUNT_INFO_GENERATED + 'AuthLoginResponseItem for ' + userData.account_id + ' created successfully');
+        return authItem;
+    } catch (e) {
+        logger.error(ERROR.ACCOUNT_INFO_FAILED + 'createFakeAuthLoginResponseItem: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+        return null;
+    }
+}
+
+/**
+ * Creates a new user from template or file using HIGH-LEVEL approach
+ * This uses AfterLoginUtil.createOrUpdateLocalAccountLock() which triggers:
+ * - Token validation via TokenParser
+ * - User creation in Room DB
+ * - Avatar download
+ * - QGBus events (com.qinggan.account.login)
+ * - UI updates (switch account)
  * @param {string} [requestedUserId] - Optional requested user ID (auto-generated if null)
  * @param {string} [filePath] - Optional path to user JSON file
  * @param {string} [token] - Optional JWT token to use
@@ -889,24 +692,26 @@ function createUser(requestedUserId, filePath, token) {
         // Update user_id in data
         userData.user_id = userId;
 
-        // Generate account_id if not present
+        // Generate account_id if not present (use local_ prefix for managed users)
         if (!userData.account_id) {
             userData.account_id = 'local_' + userId.replace('user_', '');
         }
 
         userData.updated_at = new Date().toISOString();
 
-        // Handle token - always ensure both tokens exist
+        // Handle token - always ensure both tokens exist with proper TokenUserInfo payload
         if (token) {
             userData.qr_token = token;
             logger.debug(DEBUG.TOKEN_GENERATED + userId);
         }
 
-        // Generate both tokens if either is missing
+        // Generate auth tokens with proper TokenUserInfo payload for HIGH-LEVEL flow
         if (!userData.qr_token || !userData.qr_refresh_token) {
-            const tokens = generateEternalTokens(userData);
-            userData.qr_token = tokens.qr_token;
-            userData.qr_refresh_token = tokens.qr_refresh_token;
+            const uid = userData.qr_uid || 0;
+            const aid = userData.account_id || 'unknown';
+            const tokens = generateAuthTokens(uid, aid);
+            userData.qr_token = tokens.access_token;
+            userData.qr_refresh_token = tokens.refresh_token;
             logger.debug(DEBUG.TOKEN_GENERATED + userId);
         }
 
@@ -914,13 +719,69 @@ function createUser(requestedUserId, filePath, token) {
         saveUserConfig(userId, userData, logger);
         logger.info(INFO.USER_CREATED + userId);
 
-        // Create accountInfo and loginToken Java objects
-        const accountInfo = createAccountInfo(userId, userData);
-        const loginToken = createLoginToken(userData);
+        // Create AuthLoginResponseItem for HIGH-LEVEL flow
+        const authLoginResponseItem = createFakeAuthLoginResponseItem(userData);
+        if (!authLoginResponseItem) {
+            logger.error(ERROR.ACCOUNT_INFO_FAILED + 'Failed to create AuthLoginResponseItem');
+            return null;
+        }
 
-        if (accountInfo && loginToken) {
-            // Register user in the system via UserDbManager
-            callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context);
+        // Call AfterLoginUtil.createOrUpdateLocalAccountLock() directly with HIGH-LEVEL object
+        // Signature: (Context context, AuthLoginResponseItem authLoginResponseItem, boolean isCarOwner, boolean newCreate)
+        try {
+            // Try to get current account from Room DB to determine if this is owner
+            let isCarOwner = userData.is_owner || false;
+
+            try {
+                const instance = UserDbManager.getInstance(context);
+                const currentAccount = instance.getCurrentAccount();
+                if (currentAccount) {
+                    // If there's already an owner, new users are not owners
+                    const currentAccountId = currentAccount.getAccountId();
+                    if (currentAccountId && !currentAccountId.toString().startsWith('local_')) {
+                        isCarOwner = false;
+                    }
+                }
+            } catch (e) {
+                logger.debug(DEBUG.ROOM_DB_CHECK_FAILED + 'Using default is_owner: ' + isCarOwner);
+            }
+
+            // Call createOrUpdateLocalAccountLock with HIGH-LEVEL AuthLoginResponseItem
+            const accountInfo = AfterLoginUtil.createOrUpdateLocalAccountLock(
+                context,                    // Context
+                authLoginResponseItem,      // AuthLoginResponseItem (HIGH-LEVEL)
+                isCarOwner,                 // isCarOwner
+                true                        // newCreate (true for new user)
+            );
+
+            logger.info(INFO.DIRECT_ACCOUNT_CREATION + userId + ' via HIGH-LEVEL flow');
+
+            // Call loginSuccess to trigger UI update and QGBus events
+            if (accountInfo) {
+                AfterLoginUtil.loginSuccess(context, accountInfo);
+                logger.info(INFO.LOGIN_SUCCESS + userId);
+
+                // Set global token so the app uses our custom user's tokens
+                try {
+                    TspManager.getInstance(context).setGlobalToken(authLoginResponseItem);
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'global token set for user: ' + userId);
+                } catch (e) {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'failed to set global token: ' + e.message);
+                }
+            } else {
+                logger.debug(DEBUG.ACCOUNT_INFO_FAILED + 'AccountInfo is null, loginSuccess skipped');
+            }
+        } catch (e) {
+            logger.error(ERROR.DIRECT_CALL_FAILED + 'AfterLoginUtil.createOrUpdateLocalAccountLock: ' + e.message);
+
+            // Fallback to LOW-LEVEL if HIGH-LEVEL fails
+            logger.debug(ERROR.DIRECT_CALL_FAILED + 'Falling back to LOW-LEVEL user creation');
+            const accountInfo = createAccountInfo(userId, userData);
+            const loginToken = createLoginToken(userData);
+
+            if (accountInfo && loginToken) {
+                callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context);
+            }
         }
 
         return userId;
@@ -962,7 +823,7 @@ function deleteUser(userId) {
 }
 
 /**
- * Restores all users from JSON files in USER_CONFIG_DIR
+ * Restores all users from JSON files in USER_CONFIG_DIR using HIGH-LEVEL approach
  * Checks Room DB to avoid duplicates
  * @returns {string[]} Array of restored user IDs
  */
@@ -1007,26 +868,48 @@ function restoreUsers() {
                 // Update timestamps
                 userData.updated_at = new Date().toISOString();
 
-                // Generate both tokens if either is missing
+                // Generate auth tokens with proper TokenUserInfo payload for HIGH-LEVEL flow
                 if (!userData.qr_token || !userData.qr_refresh_token) {
-                    const tokens = generateEternalTokens(userData);
-                    userData.qr_token = tokens.qr_token;
-                    userData.qr_refresh_token = tokens.qr_refresh_token;
+                    const uid = userData.qr_uid || 0;
+                    const aid = userData.account_id || 'unknown';
+                    const tokens = generateAuthTokens(uid, aid);
+                    userData.qr_token = tokens.access_token;
+                    userData.qr_refresh_token = tokens.refresh_token;
                 }
 
                 // Save user config
                 saveUserConfig(userId, userData, logger);
 
-                // Create accountInfo and loginToken
-                const accountInfo = createAccountInfo(userId, userData);
-                const loginToken = createLoginToken(userData);
+                // Create AuthLoginResponseItem for HIGH-LEVEL flow
+                const authLoginResponseItem = createFakeAuthLoginResponseItem(userData);
+                if (!authLoginResponseItem) {
+                    logger.error(ERROR.ACCOUNT_INFO_FAILED + 'Failed to create AuthLoginResponseItem for user: ' + userId);
+                    continue;
+                }
 
-                if (accountInfo && loginToken) {
-                    callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context);
+                // Call AfterLoginUtil.createOrUpdateLocalAccountLock() with HIGH-LEVEL object
+
+                try {
+                    AfterLoginUtil.createOrUpdateLocalAccountLock(
+                        context,
+                        authLoginResponseItem,
+                        false,  // isCarOwner (false for restored users)
+                        true    // newCreate
+                    );
+                    logger.info(INFO.DIRECT_ACCOUNT_CREATION + userId + ' via HIGH-LEVEL flow');
+                } catch (e) {
+                    logger.error(ERROR.DIRECT_CALL_FAILED + 'AfterLoginUtil.createOrUpdateLocalAccountLock: ' + e.message);
+
+                    // Fallback to LOW-LEVEL if HIGH-LEVEL fails
+                    const accountInfo = createAccountInfo(userId, userData);
+                    const loginToken = createLoginToken(userData);
+
+                    if (accountInfo && loginToken) {
+                        callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context);
+                    }
                 }
 
                 restored.push(userId);
-                logger.info(INFO.ACCOUNT_INFO_RESTORED + userId);
             }
         }
 
@@ -1075,142 +958,581 @@ function handleListUsers() {
  */
 function registerBroadcastReceiver() {
     try {
-        const BroadcastReceiver = Java.use('android.content.BroadcastReceiver');
-        const Intent = Java.use('android.content.Intent');
+        const IntentFilter = Java.use('android.content.IntentFilter');
 
-        // Create anonymous BroadcastReceiver
-        const receiver = BroadcastReceiver.$new({
-            onReceive: function (intent) {
-                try {
-                    if (!intent) return;
+        // Create custom BroadcastReceiver class using Java.registerClass
+        const UserManagementReceiver = Java.registerClass({
+            name: 'ru.voboost.UserManagementReceiver',
+            superClass: Java.use('android.content.BroadcastReceiver'),
+            methods: {
+                onReceive: [{
+                    returnType: 'void',
+                    argumentTypes: ['android.content.Context', 'android.content.Intent'],
+                    implementation: function (context, intent) {
+                        try {
+                            if (!intent) return;
 
-                    const action = intent.getAction();
-                    if (!action) return;
+                            const action = intent.getAction();
+                            if (!action) return;
 
-                    logger.debug(DEBUG.BROADCAST_COMMAND_RECEIVED + action);
+                            logger.debug(DEBUG.BROADCAST_COMMAND_RECEIVED + action);
 
-                    if (action === BROADCAST_CREATE_USER) {
-                        const userId = intent.getStringExtra('user_id') || null;
-                        const filePath = intent.getStringExtra('file_path') || null;
-                        const token = intent.getStringExtra('token') || null;
+                            if (action === BROADCAST_CREATE_USER) {
+                                const userId = intent.getStringExtra('user_id') || null;
+                                const filePath = intent.getStringExtra('file_path') || null;
+                                const token = intent.getStringExtra('token') || null;
 
-                        const result = createUser(userId, filePath, token);
-                        if (result) {
-                            logger.info(INFO.USER_CREATED + result);
-                        }
-                    } else if (action === BROADCAST_DELETE_USER) {
-                        const userId = intent.getStringExtra('user_id');
-                        if (userId) {
-                            if (deleteUser(userId)) {
-                                logger.info(INFO.USER_DELETED + userId);
+                                const result = createUser(userId, filePath, token);
+                                if (result) {
+                                    logger.info(INFO.USER_CREATED + result);
+                                }
+                            } else if (action === BROADCAST_DELETE_USER) {
+                                const userId = intent.getStringExtra('user_id');
+                                if (userId) {
+                                    if (deleteUser(userId)) {
+                                        logger.info(INFO.USER_DELETED + userId);
+                                    }
+                                }
+                            } else if (action === BROADCAST_RESTORE_USERS) {
+                                const restored = restoreUsers();
+                                logger.info(INFO.USERS_RESTORED + restored.length);
+                            } else if (action === BROADCAST_LIST_USERS) {
+                                const userList = handleListUsers();
+                                logger.debug(DEBUG.USER_LIST_BROADCAST + userList.join(', ') || DEBUG.USER_LIST_EMPTY);
+                            } else {
+                                // Not our command - pass to original receiver
+                                return;
                             }
+                        } catch (e) {
+                            logger.error(ERROR.BROADCAST_PARSE_FAILED + e.message);
                         }
-                    } else if (action === BROADCAST_RESTORE_USERS) {
-                        const restored = restoreUsers();
-                        logger.info(INFO.USERS_RESTORED + restored.length);
-                    } else if (action === BROADCAST_LIST_USERS) {
-                        const userList = handleListUsers();
-                        logger.debug(DEBUG.USER_LIST_BROADCAST + userList.join(', ') || DEBUG.USER_LIST_EMPTY);
-                    } else {
-                        logger.debug(DEBUG.BROADCAST_COMMAND_UNKNOWN + action);
                     }
-                } catch (e) {
-                    logger.error(ERROR.BROADCAST_PARSE_FAILED + e.message);
-                }
+                }]
             }
         });
 
-        // Register the receiver
-        const intentFilter = Java.use('android.content.IntentFilter').$new();
+        // Register the receiver using LoginService.getInstance()
+        const intentFilter = IntentFilter.$new();
         intentFilter.addAction(BROADCAST_CREATE_USER);
         intentFilter.addAction(BROADCAST_DELETE_USER);
         intentFilter.addAction(BROADCAST_RESTORE_USERS);
         intentFilter.addAction(BROADCAST_LIST_USERS);
 
-        context.registerReceiver(receiver, intentFilter.$new());
-        broadcastReceiver = receiver; // Сохраняем для возможной регистрации/отмены
-        logger.info(INFO.BROADCAST_REGISTERED + BROADCAST_CREATE_USER);
+        const receiverInstance = UserManagementReceiver.$new();
+
+        // Get LoginService instance and register receiver
+        const loginServiceInstance = LoginService.getInstance();
+        if (loginServiceInstance) {
+            loginServiceInstance.registerReceiver(receiverInstance, intentFilter);
+            broadcastReceiver = receiverInstance;
+            logger.info(INFO.BROADCAST_REGISTERED + BROADCAST_CREATE_USER);
+        } else {
+            logger.error(ERROR.CONTEXT_GET_FAILED + 'LoginService.getInstance() returned null');
+        }
     } catch (e) {
         logger.error(ERROR.BROADCAST_REGISTER_FAILED + e.message);
     }
 }
 
 /**
- * Hook for AfterLoginUtil.createOrUpdateLocalAccountLock - intercepts original login flow
- * This hook captures the real authentication flow from the app to preserve it
+ * Unregisters Broadcast Receiver for user management commands
  */
-function hookAfterLoginUtilCreateOrUpdateLocalAccountLock() {
+function unregisterBroadcastReceiver() {
     try {
-        const AfterLoginUtil = Java.use('com.qinggan.app.remote.login.AfterLoginUtil');
-
-        // Hook the correct signature: (Context, AuthLoginResponseItem, boolean, boolean)
-        AfterLoginUtil.createOrUpdateLocalAccountLock.overload(
-            'android.content.Context',
-            'com.qinggan.tsp.models.auth.AuthLoginResponseItem',
-            'boolean',
-            'boolean'
-        ).implementation = function (context, authLoginResponseItem, isCarOwner, newCreate) {
-            try {
-                // Extract accountId from AuthLoginResponseItem
-                const data = authLoginResponseItem.getData();
-                if (data) {
-                    const tokenUserInfo = Java.use('com.qinggan.tsp.models.auth.TokenParser')
-                        .getTokenUserInfo(data.getRefreshtoken());
-
-                    if (tokenUserInfo) {
-                        const accountId = tokenUserInfo.getAid();
-                        logger.debug(DEBUG.ACCOUNT_LOCK_CHECK + accountId);
-
-                        // Check if this is a user we're managing (starts with "local_")
-                        const isManagedUser = accountId && accountId.toString().startsWith('local_');
-
-                        if (isManagedUser) {
-                            logger.debug(DEBUG.DIRECT_ACCOUNT_CREATION + accountId);
-                        }
-                    }
-                }
-
-                // Call original method to let the app proceed normally
-                return this.createOrUpdateLocalAccountLock(context, authLoginResponseItem, isCarOwner, newCreate);
-            } catch (e) {
-                logger.error(ERROR.DIRECT_CALL_FAILED + 'createOrUpdateLocalAccountLock hook: ' + e.message);
-                // Call original as fallback
-                return this.createOrUpdateLocalAccountLock(context, authLoginResponseItem, isCarOwner, newCreate);
-            }
-        };
-
-        logger.debug(DEBUG.HOOK_INSTALLED + 'AfterLoginUtil.createOrUpdateLocalAccountLock');
+        if (broadcastReceiver) {
+            context.unregisterReceiver(broadcastReceiver);
+            logger.debug(DEBUG.BROADCAST_UNREGISTERED + 'user-mod');
+            broadcastReceiver = null;
+        }
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'AfterLoginUtil.createOrUpdateLocalAccountLock: ' + e.message);
+        logger.error('Failed to unregister broadcast receiver: ' + e.message);
     }
 }
 
 /**
- * Hook for AfterLoginUtil.loginSuccess - intercepts login completion
+ * Hook for TspManager.getQRRandomCode(vin, pdsn)
+ * Returns a dummy QR code response via callback instead of calling the server
  */
-function hookAfterLoginUtilLoginSuccess() {
+function hookGetQRRandomCode() {
     try {
-        const AfterLoginUtil = Java.use('com.qinggan.app.remote.login.AfterLoginUtil');
+        TspManager.getQRRandomCode.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (vin, pdsn, restCallback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getQRRandomCode');
 
-        // loginSuccess has multiple overloads, hook the most common one
-        AfterLoginUtil.loginSuccess.overload('java.lang.String', 'java.lang.String').implementation =
-            function (accountId, token) {
-                logger.debug(DEBUG.LOGIN_SUCCESS_INTERCEPTED + 'accountId=' + accountId);
+            // Create fake RandomQRCodeResp with dummy QR code
+            const dummyCode = '123456';
+            const response = createRandomQRCodeResp(dummyCode);
+            if (!response) {
+                logger.error(ERROR.HOOK_FAILED + 'Failed to create RandomQRCodeResp');
+                return;
+            }
 
-                // Call original to let the app proceed normally
-                return this.loginSuccess(accountId, token);
-            };
+            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+            const headersBuilder = HeadersBuilder.$new();
+            const mockHeaders = headersBuilder.build();
 
-        AfterLoginUtil.loginSuccess.overload('java.lang.String').implementation =
-            function (accountId) {
-                logger.debug(DEBUG.LOGIN_SUCCESS_INTERCEPTED + 'accountId=' + accountId);
+            // Create RestResponse wrapper with non-null headers
+            const mockResponse = Response.success(response, mockHeaders);
+            const restResponse = RestResponse.$new(mockResponse);
 
-                return this.loginSuccess(accountId);
-            };
+            // Invoke success callback with fake response
+            restCallback.success(response, restResponse);
 
-        logger.debug(DEBUG.HOOK_INSTALLED + 'AfterLoginUtil.loginSuccess');
+            logger.info(INFO.QR_CODE_SCANNED + ' dummy code: ' + dummyCode);
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getQRRandomCode');
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'AfterLoginUtil.loginSuccess: ' + e.message);
+        logger.error(ERROR.HOOK_FAILED + 'TspManager.getQRRandomCode: ' + e.message);
+    }
+}
+
+/**
+ * Hook for LoginServiceInterfaceImpl.requestBindUserList()
+ * Returns all users from DB as BindUserBean list instead of calling the server
+ */
+function hookRequestBindUserList() {
+    try {
+        // Override requestBindUserList with IAccountResp callback parameter
+        LoginServiceInterfaceImpl.requestBindUserList.overload(
+            'com.qinggan.app.login.IAccountResp'
+        ).implementation = function (callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestBindUserList');
+
+            try {
+                // Get all users from UserDbManager
+                const userDbManager = UserDbManager.getInstance(context);
+                const allUsers = userDbManager.getAllUsers();
+
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Got ' + allUsers.size() + ' users from DB');
+
+                // Create BindUserBean structure
+                const BindUserBean = Java.use('com.qinggan.tsp.models.account.BindUserBean');
+                const DataBean = Java.use('com.qinggan.tsp.models.account.BindUserBean$DataBean');
+                const BindUserInfo = Java.use('com.qinggan.tsp.models.account.BindUserBean$BindUserInfo');
+
+                const data = DataBean.$new();
+                data.setCount(Java.cast(allUsers, 'java.util.List').size().toString());
+                data.setCarOwner(false);
+
+                const bindUserInfoList = Java.use('java.util.ArrayList').$new();
+
+                // Convert each AccountInfoBean to BindUserInfo
+                for (let i = 0; i < allUsers.size(); i++) {
+                    //TODO: Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
+                    const user = Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
+                    const bindInfo = BindUserInfo.$new();
+
+                    bindInfo.setUserAccountId(user.getAccountId());
+                    bindInfo.setUserName(user.getName() || '');
+                    bindInfo.setMobilePhone(user.getNumber() || '');
+                    bindInfo.setNickname(user.getNumber() || '');
+                    bindInfo.setAvatar(user.getIconPath() || '');
+                    bindInfo.setRelationShip(user.isOwner() ? 1 : 0);
+
+                    bindUserInfoList.add(bindInfo);
+                }
+
+                data.setUserInfos(bindUserInfoList);
+
+                // Create BindUserBean response
+                const bindUserBean = BindUserBean.$new();
+                bindUserBean.setStatusCode('0');
+                bindUserBean.setStatusMessage('成功');
+                bindUserBean.setData(data);
+
+                // Call callback with the user list
+                const ArrayList = Java.use('java.util.ArrayList');
+                const resultlist = ArrayList.$new();
+
+                for (let i = 0; i < bindUserInfoList.size(); i++) {
+                    const info = bindUserInfoList.get(i);
+
+                    // Create AccountInfoBean from BindUserInfo
+                    const accountInfo = AccountInfoBean.$new();
+                    accountInfo.setAccountId(info.getUserAccountId());
+                    accountInfo.setName(info.getUserName());
+                    accountInfo.setNumber(info.getMobilePhone());
+                    accountInfo.setIconPath(info.getAvatar());
+                    accountInfo.setOwner(info.getRelationShip() === 1);
+
+                    // Set default values for other fields
+                    accountInfo.setFaceId(-1);
+                    accountInfo.setSoundId(0);
+                    accountInfo.setUserid(1000 + i);
+                    accountInfo.setGuest(false);
+
+                    resultlist.add(accountInfo);
+                }
+
+                callback.callback(resultlist);
+                logger.debug(DEBUG.BIND_REQUEST_RECEIVED + 'callback invoked with ' + resultlist.size() + ' users');
+
+            } catch (e) {
+                logger.error(ERROR.DIRECT_CALL_FAILED + 'requestBindUserList: ' + e.message);
+                try {
+                    const ArrayList = Java.use('java.util.ArrayList');
+                    callback.callback(ArrayList.$new());
+                } catch (err) {
+                    logger.error(ERROR.DIRECT_CALL_FAILED + 'IAccountResp.callback fallback: ' + err.message);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestBindUserList installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'LoginServiceInterfaceImpl.requestBindUserList: ' + e.message);
+    }
+}
+
+/**
+ * Hook for LoginServiceInterfaceImpl.requestCheckPassword()
+ * Always returns success for password '0000' (default offline password)
+ */
+function hookRequestCheckPassword() {
+    try {
+        const UICallbackUtils = Java.use('com.qinggan.app.login.UICallbackUtils');
+        const RestCode = Java.use('com.qinggan.app.login.RestCode');
+
+        // Override requestCheckPassword with password, loginId, ICommonResp callback
+        LoginServiceInterfaceImpl.requestCheckPassword.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.app.login.ICommonResp'
+        ).implementation = function (password, loginId, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestCheckPassword');
+
+            const DEFAULT_PASSWORD = '000000';
+
+            if (password === DEFAULT_PASSWORD) {
+                // Success for default password
+                UICallbackUtils.callBack(callback, '0', '成功');
+                logger.debug(DEBUG.BIND_REQUEST_RECEIVED + 'Password check passed (default password)');
+            } else {
+                // Fail for other passwords
+                UICallbackUtils.callBack(callback, RestCode.FAILED.value, '密码错误');
+                logger.debug(DEBUG.BIND_REQUEST_RECEIVED + 'Password check failed (not default password)');
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestCheckPassword installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'LoginServiceInterfaceImpl.requestCheckPassword: ' + e.message);
+    }
+}
+
+/**
+ * Hook for TspManager.tencentPasswordLoginEncrypt() - intercepts password login flow
+ * Returns result without calling server to avoid NullPointerException when ServiceManager is null
+ * Also updates tokens in AccountInfoBean to prevent expiration issues
+ */
+function hookTencentPasswordLoginEncrypt() {
+    TspManager.tencentPasswordLoginEncrypt.overload(
+        'java.lang.String',
+        'java.lang.String',
+        'java.lang.String',
+        'com.qinggan.tsp.restmiddle.RestCallback'
+    ).implementation = function (vin, account, pwd, callback) {
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.tencentPasswordLoginEncrypt');
+        logger.info(INFO.TENNET_PASSWORD_LOGIN + 'account=' + account + ', vin=' + vin);
+
+        try {
+            // === ШАГ 1: Найти пользователя в Room DB по номеру телефона ===
+            const dbInstance = UserDbManager.getInstance(context);
+            const allUsers = dbInstance.getAllUsers();
+            let targetAccountInfo = null;
+
+            if (allUsers) {
+                for (let i = 0; i < allUsers.size(); i++) {
+                    const user = Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
+                    const userNumber = user.getNumber();
+                    if (userNumber && userNumber.toString() === account) {
+                        targetAccountInfo = user;
+                        break;
+                    }
+                }
+            }
+
+            if (!targetAccountInfo) {
+                const error = RestError.$new();
+                error.setMessage('User not found: ' + account);
+                callback.failure(error);
+                return;
+            }
+
+            const tencentLoginResult = createTencentLoginResultFromAccountInfoBean(targetAccountInfo);
+            // === ШАГ 3: Создать RestResponse и вызвать callback ===
+
+            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+            const headersBuilder = HeadersBuilder.$new();
+            const mockHeaders = headersBuilder.build();
+
+            const mockResponse = Response.success(tencentLoginResult, mockHeaders);
+            const restResponse = RestResponse.$new(mockResponse);
+
+            // Ensure we're on main thread for callback
+            Java.perform(function () {
+                callback.success(tencentLoginResult, restResponse);
+            });
+
+            logger.info(INFO.TENCENT_PASSWORD_LOGIN_SUCCESS + 'user=' + account + ', uid=' + userInfo.uid);
+
+        } catch (e) {
+            logger.error(ERROR.TENCENT_PASSWORD_LOGIN_FAILED + e.message);
+            logger.error('Stack: ' + e.stack);
+
+            if (callback) {
+                const error = RestError.$new();
+                error.setMessage(e.message);
+                callback.failure(error);
+            }
+        }
+    };
+
+    logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.tencentPasswordLoginEncrypt installed');
+}
+
+/**
+ * Hook for TspManager.getScanQrCodeResult - emulates QR code scanning
+ * Returns a fake TencentLoginResult with eternal JWT tokens instead of calling the server
+ * This is the KEY hook that enables offline user creation
+ */
+function hookGetScanQrCodeResult() {
+    try {
+        // getScanQrCodeResult(String vin, String cookie, RestCallback<TencentLoginResult> callback)
+        TspManager.getScanQrCodeResult.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (vin, cookie, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
+
+            try {
+                if (!defaultUserData) {
+                    logger.error(ERROR.DEFAULT_USER_LOAD_FAILED);
+                    return;
+                }
+
+                logger.info(INFO.EMULATING_QR + defaultUserData.qr_nick);
+
+                // Generate both tokens using unified function
+                const uid = defaultUserData.qr_uid || 0;
+                const aid = defaultUserData.account_id || 'unknown';
+                const tokens = generateAuthTokens(uid, aid)
+                defaultUserData.qr_token = tokens.qr_token;
+                defaultUserData.qr_refresh_token = tokens.qr_refresh_token;
+
+                // Build fake TencentLoginResult
+                const tencentLoginResult = createTencentLoginResult(defaultUserData);
+                if (!tencentLoginResult) {
+                    logger.error(ERROR.HOOK_FAILED + 'Failed to create TencentLoginResult');
+                    return;
+                }
+
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper from a mock Retrofit Response with non-null headers
+                const mockResponse = Response.success(tencentLoginResult, mockHeaders);
+                const restResponse = RestResponse.$new(mockResponse);
+
+                // Create callback and invoke success directly via onResponse (standard Retrofit method)
+                const cb = createRestCallback(function (data, resp) {
+                    logger.debug(DEBUG.QR_LOGIN_SUCCESS + 'uid=' + defaultUserData.qr_uid);
+                });
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                Java.cast(cb, Java.use('retrofit2.Callback')).onResponse(null, mockResponse);
+
+                logger.info(INFO.EMULATING_QR + 'QR login emulated successfully — user will be created by app');
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'getScanQrCodeResult: ' + e.message);
+
+                // Fallback: try to invoke failure on the passed callback
+                if (callback) {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                }
+            }
+
+            // Don't call original method - we handle it locally
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'TspManager.getScanQrCodeResult: ' + e.message);
+    }
+}
+
+/**
+ * Hook for TspManager.getUserSettingPreference - intercepts getting settings from server
+ * Returns cached settings from file via callback instead of calling the server
+ */
+function hookGetUserSettingPreference() {
+    try {
+        TspManager.getUserSettingPreference.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceType, type, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference');
+
+            try {
+                // Get current user ID from Room DB
+                const accountId = getCurrentAccountId(context);
+                let userId = null;
+
+                if (accountId) {
+                    // Convert local_001 -> user_001
+                    userId = accountId.replace('local_', 'user_');
+                } else {
+                    logger.debug(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
+                    userId = '1';
+                }
+
+                let userData = loadUserConfig(userId, logger);
+
+                if (!userData) {
+                    userData = defaultUserData ? JSON.parse(JSON.stringify(defaultUserData)) : {};
+                }
+
+                // Get cached settings
+                const settings = userData.settings || {};
+                let resultValue = null;
+                if (settings[type]) {
+                    resultValue = settings[type];
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + JSON.stringify(resultValue) + ' for user=' + userId);
+                } else {
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (not found, returning empty) for user=' + userId);
+                }
+
+                // Build UserSettingResp response object
+                const userSettingResp = createUserSettingResp(type, resultValue);
+
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper from a mock Retrofit Response with non-null headers
+                const mockResponse = Response.success(userSettingResp, mockHeaders);
+                const restResponse = RestResponse.$new(mockResponse);
+
+                // Create callback and invoke success directly via onResponse (standard Retrofit method)
+                const cb = createRestCallback(function (data, resp) {
+                    logger.debug(DEBUG.CALLBACK_SUCCESS + ' UserSettingResp');
+                });
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                Java.cast(cb, Java.use('retrofit2.Callback')).onResponse(null, mockResponse);
+
+                logger.debug(DEBUG.SETTINGS_LOADED + 'callback invoked for: ' + type);
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + e.message);
+
+                // Fallback: try to invoke failure on the passed callback
+                if (callback) {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                }
+            }
+
+            // Don't call original method - we handle it locally
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'TspManager.getUserSettingPreference: ' + e.message);
+    }
+}
+
+/**
+ * Hook for TspManager.getNewUserSettingPreference - intercepts getting new format settings from server
+ * Returns cached settings from file via callback instead of calling the server
+ */
+function hookGetNewUserSettingPreference() {
+    try {
+        TspManager.getNewUserSettingPreference.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceType, type, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference');
+
+            try {
+                // Get current user ID from Room DB
+                const accountId = getCurrentAccountId(context);
+                let userId = null;
+
+                if (accountId) {
+                    // Convert local_001 -> user_001
+                    userId = accountId.replace('local_', 'user_');
+                } else {
+                    logger.debug(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
+                    userId = '1';
+                }
+
+                let userData = loadUserConfig(userId, logger);
+
+                if (!userData) {
+                    userData = defaultUserData ? JSON.parse(JSON.stringify(defaultUserData)) : {};
+                }
+
+                // Get cached settings
+                const settings = userData.settings || {};
+                let resultValue = null;
+                if (settings[type]) {
+                    resultValue = settings[type];
+                    logger.debug(DEBUG.NEW_SETTINGS_GET + type + '=' + JSON.stringify(resultValue) + ' for user=' + userId);
+                } else {
+                    logger.debug(DEBUG.NEW_SETTINGS_GET + type + ' (not found, returning empty) for user=' + userId);
+                }
+
+                // Build TspNewDataCenterBean response object
+                const tspNewDataBean = createTspNewDataCenterBean(type, deviceType, resultValue);
+
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper from a mock Retrofit Response with non-null headers
+                const mockResponse = Response.success(tspNewDataBean, mockHeaders);
+                const restResponse = RestResponse.$new(mockResponse);
+
+                // Create callback and invoke success directly
+                const cb = createRestCallback(function (data, resp) {
+                    logger.debug(DEBUG.CALLBACK_SUCCESS + ' TspNewDataCenterBean');
+                });
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                Java.cast(cb, Java.use('retrofit2.Callback')).onResponse(null, mockResponse);
+
+                logger.debug(DEBUG.NEW_SETTINGS_GET + 'callback invoked for: ' + type);
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + e.message);
+
+                // Fallback: try to invoke failure on the passed callback
+                if (callback) {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                }
+            }
+
+            // Don't call original method - we handle it locally
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'TspManager.getNewUserSettingPreference: ' + e.message);
     }
 }
 
@@ -1220,8 +1542,6 @@ function hookAfterLoginUtilLoginSuccess() {
  */
 function hookSyncDevice() {
     try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-
         // Find the correct overload for syncDevice
         // syncDevice(String softwareVersion, String hardwareVersion, String engineCode, RestCallback<SyncDeviceResponse> callback)
         TspManager.syncDevice.overload(
@@ -1241,7 +1561,7 @@ function hookSyncDevice() {
                     // Convert local_001 -> user_001
                     userId = accountId.replace('local_', 'user_');
                 } else {
-                    logger.warn(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
+                    logger.debug(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
                     userId = '1';
                 }
 
@@ -1258,17 +1578,22 @@ function hookSyncDevice() {
                 // Build SyncDeviceResponse success object
                 const syncResp = createSyncDeviceResponse();
 
-                // Create RestResponse wrapper
-                const Response = Java.use('retrofit2.Response');
-                const mockResponse = Response.success(syncResp, null);
-                const RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper with non-null headers
+                const mockResponse = Response.success(syncResp, mockHeaders);
                 const restResponse = RestResponse.$new(mockResponse);
 
                 // Create callback and invoke success
                 const cb = createRestCallback(function (data, resp) {
                     logger.debug(DEBUG.CALLBACK_SUCCESS + ' SyncDeviceResponse');
                 });
-                cb.success(syncResp, restResponse);
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                Java.cast(cb, Java.use('retrofit2.Callback')).onResponse(null, mockResponse);
 
                 logger.debug(DEBUG.SETTINGS_LOADED + 'syncDevice callback invoked');
             } catch (e) {
@@ -1276,7 +1601,6 @@ function hookSyncDevice() {
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
-                    const RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
                     const error = RestError.$new();
                     error.setMessage(e.message);
                     callback.failure(error);
@@ -1298,8 +1622,6 @@ function hookSyncDevice() {
  */
 function hookAddUserDeviceSettingPreference() {
     try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-
         TspManager.addUserDeviceSettingPreference.overload(
             'java.lang.String',
             'int',
@@ -1317,7 +1639,7 @@ function hookAddUserDeviceSettingPreference() {
                     // Convert local_001 -> user_001
                     userId = accountId.replace('local_', 'user_');
                 } else {
-                    logger.warn(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
+                    logger.debug(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
                     userId = '1';
                 }
 
@@ -1347,17 +1669,22 @@ function hookAddUserDeviceSettingPreference() {
                 // Build BaseBean success response
                 const baseBean = createBaseBeanSuccess();
 
-                // Create RestResponse wrapper
-                const Response = Java.use('retrofit2.Response');
-                const mockResponse = Response.success(baseBean, null);
-                const RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper with non-null headers
+                const mockResponse = Response.success(baseBean, mockHeaders);
                 const restResponse = RestResponse.$new(mockResponse);
 
-                // Create callback and invoke success
+                // Create callback and invoke success directly via onResponse (standard Retrofit method)
                 const cb = createRestCallback(function (data, resp) {
                     logger.debug(DEBUG.CALLBACK_SUCCESS + ' BaseBean (device setting)');
                 });
-                cb.success(baseBean, restResponse);
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                Java.cast(cb, Java.use('retrofit2.Callback')).onResponse(null, mockResponse);
 
                 logger.debug(DEBUG.SETTINGS_SAVED + 'callback invoked for device: ' + deviceId);
             } catch (e) {
@@ -1365,7 +1692,7 @@ function hookAddUserDeviceSettingPreference() {
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
-                    const RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
+
                     const error = RestError.$new();
                     error.setMessage(e.message);
                     callback.failure(error);
@@ -1387,8 +1714,6 @@ function hookAddUserDeviceSettingPreference() {
  */
 function hookAddUserSettingPreference() {
     try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-
         TspManager.addUserSettingPreference.overload(
             'java.lang.String',
             'java.lang.String',
@@ -1406,7 +1731,7 @@ function hookAddUserSettingPreference() {
                     // Convert local_001 -> user_001
                     userId = accountId.replace('local_', 'user_');
                 } else {
-                    logger.warn(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
+                    logger.debug(DEBUG.SETTINGS_NO_CURRENT_USER + ', using default user');
                     userId = '1';
                 }
 
@@ -1432,17 +1757,22 @@ function hookAddUserSettingPreference() {
                 // Build BaseBean success response
                 const baseBean = createBaseBeanSuccess();
 
-                // Create RestResponse wrapper
-                const Response = Java.use('retrofit2.Response');
-                const mockResponse = Response.success(baseBean, null);
-                const RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper with non-null headers
+                const mockResponse = Response.success(baseBean, mockHeaders);
                 const restResponse = RestResponse.$new(mockResponse);
 
-                // Create callback and invoke success
+                // Create callback and invoke success directly via onResponse (standard Retrofit method)
                 const cb = createRestCallback(function (data, resp) {
                     logger.debug(DEBUG.CALLBACK_SUCCESS + ' BaseBean (user setting)');
                 });
-                cb.success(baseBean, restResponse);
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                Java.cast(cb, Java.use('retrofit2.Callback')).onResponse(null, mockResponse);
 
                 logger.debug(DEBUG.SETTINGS_SAVED + 'callback invoked for: ' + deviceType + ':' + type);
             } catch (e) {
@@ -1450,7 +1780,6 @@ function hookAddUserSettingPreference() {
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
-                    const RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
                     const error = RestError.$new();
                     error.setMessage(e.message);
                     callback.failure(error);
@@ -1467,23 +1796,120 @@ function hookAddUserSettingPreference() {
 }
 
 /**
- * Unregisters Broadcast Receiver for user management commands
+ * Hook for TencentLoginAfterUtil.tencentQRLoginSuccess
+ * Intercepts QR login flow and injects custom user data instead of calling the server
+ *
+ * This is the HIGH-LEVEL hook that preserves all app infrastructure:
+ * - Switch account
+ * - UI updates
+ * - QGBus events
+ * - Device binding request (if owner doesn't exist)
  */
-function unregisterBroadcastReceiver() {
+function hookTencentQRLoginSuccess() {
     try {
-        if (broadcastReceiver) {
-            context.unregisterReceiver(broadcastReceiver);
-            logger.debug(DEBUG.BROADCAST_UNREGISTERED + 'user-mod');
-            broadcastReceiver = null;
-        }
+        const TencentLoginAfterUtil = Java.use('com.qinggan.app.remote.utils.biz.TencentLoginAfterUtil');
+
+        // tencentQRLoginSuccess(LoginService, TencentLoginResult.DataBean)
+        TencentLoginAfterUtil.tencentQRLoginSuccess.overload(
+            'com.qinggan.app.login.LoginService',
+            'com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean'
+        ).implementation = function (loginService, tencentLoginResultData) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TencentLoginAfterUtil.tencentQRLoginSuccess');
+
+            try {
+                if (!defaultUserData) {
+                    logger.debug('defaultUserData not initialized, using original flow');
+                    return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
+                }
+
+                // Check if we should inject custom user data (local_ accounts)
+                const accountId = tencentLoginResultData.getUserInfo().getAid();
+                const isManagedUser = accountId && accountId.toString().startsWith('local_');
+
+                if (!isManagedUser) {
+                    logger.debug('Account is not managed (not local_*), using original flow');
+                    return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
+                }
+
+                // Inject custom user data
+                logger.info('Injecting custom user data for account: ' + accountId);
+
+                // Create fake AuthLoginResponseItem from defaultUserData
+                const authLoginResponseItem = createFakeAuthLoginResponseItem(defaultUserData);
+                if (!authLoginResponseItem) {
+                    logger.error('Failed to create AuthLoginResponseItem');
+                    return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
+                }
+
+                // Call original method with fake data - this triggers the full login flow
+                const result = this.tencentQRLoginSuccess(loginService, authLoginResponseItem);
+
+                if (result) {
+                    logger.info('Custom user injected successfully via QR login flow');
+                } else {
+                    logger.debug('QR login returned false, but custom user may still be created');
+                }
+
+                return result;
+            } catch (e) {
+                logger.error('Error in tencentQRLoginSuccess hook: ' + e.message);
+                // Fallback to original
+                return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TencentLoginAfterUtil.tencentQRLoginSuccess');
     } catch (e) {
-        logger.error('Failed to unregister broadcast receiver: ' + e.message);
+        logger.error(ERROR.HOOK_FAILED + 'TencentLoginAfterUtil.tencentQRLoginSuccess: ' + e.message);
+    }
+}
+
+/**
+ * Hooks RefreshTokenUtils to bypass server connectivity check and prevent blocking
+ */
+function hookRefreshTokenUtils() {
+    try {
+
+        // Hook setTspConnect to always set isTspConnect = true
+        RefreshTokenUtils.setTspConnect.implementation = function (isConnected) {
+            const JavaBoolean = Java.use('java.lang.Boolean');
+            this.isTspConnect.value = JavaBoolean.$new(true);
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'setTspConnect forced to true');
+        };
+
+        // Hook autoLogin and refreshToken to do nothing (no server needed)
+        RefreshTokenUtils.autoLogin.overload('boolean', 'com.qinggan.tsp.models.auth.AuthLoginResponseItem').implementation = function (isRefreshToken, item) {
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin skipped (no server)');
+        };
+
+        RefreshTokenUtils.refreshToken.implementation = function () {
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken skipped (no server)');
+        };
+
+        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'RefreshTokenUtils hooks installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
     }
 }
 
 function init() {
     ActivityThread = Java.use('android.app.ActivityThread');
+    RefreshTokenUtils = Java.use('com.qinggan.app.remote.utils.biz.RefreshTokenUtils');
+    Response = Java.use('retrofit2.Response');
+    RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
+    TspManager = Java.use('com.qinggan.tsp.TspManager');
+    UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
+    LoginServiceInterfaceImpl = Java.use('com.qinggan.app.remote.LoginServiceInterfaceImpl');
+    AccountInfoBean = Java.use('com.qinggan.app.login.AccountInfoBean');
+    RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
+    AfterLoginUtil = Java.use('com.qinggan.app.remote.utils.biz.AfterLoginUtil');
+    LoginService = Java.use('com.qinggan.app.login.LoginService');
+    TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
+    TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
+    TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
+
     context = ActivityThread.currentApplication().getApplicationContext();
+    RefreshTokenUtils.getInstance(context).setTspConnect(true);
 }
 
 /**
@@ -1496,34 +1922,28 @@ function main() {
 
     // Initialize default user first
     initializeDefaultUser();
-
-    // Set up RPC exports for runtime management
-    setupRPCExports();
-
     // Hook QR code generation (no server required)
     hookGetQRRandomCode();
-
     // Hook bind user list request
     hookRequestBindUserList();
-
+    // Hook Tencent password login encrypt - bypass server check for offline mode
+    hookTencentPasswordLoginEncrypt();
+    // Hook password check (use default password '0000' for offline mode)
+    hookRequestCheckPassword();
     // Hook QR code scan result (KEY hook - emulates QR scanning for offline user creation)
     hookGetScanQrCodeResult();
-
     // Hook syncDevice to intercept settings loading
     hookSyncDevice();
-
     // Hook settings save methods (intercept sending to server)
     hookAddUserDeviceSettingPreference();
     hookAddUserSettingPreference();
-
     // Hook settings load methods (return cached settings instead of calling server)
     hookGetUserSettingPreference();
     hookGetNewUserSettingPreference();
-
-    // Hook AfterLoginUtil for user management
-    hookAfterLoginUtilCreateOrUpdateLocalAccountLock();
-    hookAfterLoginUtilLoginSuccess();
-
+    // Hook RefreshTokenUtils.setTspConnect to bypass server connectivity check
+    hookRefreshTokenUtils();
+    // Hook TencentLoginAfterUtil for intercepting QR login flow and injecting custom user data
+    hookTencentQRLoginSuccess();
     // Register Broadcast Receiver for user management commands
     registerBroadcastReceiver();
 
