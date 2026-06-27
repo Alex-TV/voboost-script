@@ -1050,6 +1050,37 @@ function unregisterBroadcastReceiver() {
 }
 
 /**
+ * Creates a fake TencentQRCodeResp Java object with dummy QR data
+ * @param {string} dummyQrText - Dummy QR text code
+ * @param {string} dummyCookie - Dummy cookie for QR scanning
+ * @param {number} interval - Scan interval in seconds
+ * @returns {Object} TencentQRCodeResp instance
+ */
+function createTencentQRCodeResp(dummyQrText, dummyCookie, interval) {
+    try {
+        const TencentQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp');
+        const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp$DataBean');
+
+        const response = TencentQRCodeResp.$new();
+        response.setStatusCode('0');
+        response.setStatusMessage('success');
+
+        const data = DataBean.$new();
+        data.setQrText(dummyQrText);
+        data.setCookie(dummyCookie);
+        data.setInterval(interval);
+
+        response.setData(data);
+
+        logger.debug(DEBUG.QR_CODE_GENERATED + 'TencentQRCodeResp created with qrText=' + dummyQrText);
+        return response;
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'createTencentQRCodeResp: ' + e.message);
+        return null;
+    }
+}
+
+/**
  * Hook for TspManager.getQRRandomCode(vin, pdsn)
  * Returns a dummy QR code response via callback instead of calling the server
  */
@@ -1091,23 +1122,68 @@ function hookGetQRRandomCode() {
 }
 
 /**
- * Hook for LoginServiceInterfaceImpl.requestBindUserList()
- * Returns all users from DB as BindUserBean list instead of calling the server
+ * Hook for TspManager.getTencentLoginQrCode(vin, callback)
+ * Returns a dummy Tencent QR code response instead of calling the server
  */
-function hookRequestBindUserList() {
+function hookGetTencentLoginQrCode() {
     try {
-        // Override requestBindUserList with IAccountResp callback parameter
-        LoginServiceInterfaceImpl.requestBindUserList.overload(
-            'com.qinggan.app.login.IAccountResp'
-        ).implementation = function (callback) {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestBindUserList');
+        TspManager.getTencentLoginQrCode.overload(
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (vin, restCallback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getTencentLoginQrCode');
+
+            // Create fake TencentQRCodeResp with dummy QR data
+            const dummyQrText = 'voboost_qr_' + Date.now();
+            const dummyCookie = 'dummy_cookie_' + Date.now();
+            const interval = 3; // 3 seconds scan interval
+
+            const response = createTencentQRCodeResp(dummyQrText, dummyCookie, interval);
+            if (!response) {
+                logger.error(ERROR.HOOK_FAILED + 'Failed to create TencentQRCodeResp');
+                return;
+            }
+
+            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+            const headersBuilder = HeadersBuilder.$new();
+            const mockHeaders = headersBuilder.build();
+
+            // Create RestResponse wrapper with non-null headers
+            const mockResponse = Response.success(response, mockHeaders);
+            const restResponse = RestResponse.$new(mockResponse);
+
+            // Invoke success callback with fake response
+            restCallback.success(response, restResponse);
+
+            logger.info(INFO.QR_CODE_GENERATED + 'Tencent QR code: ' + dummyQrText);
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getTencentLoginQrCode');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'TspManager.getTencentLoginQrCode: ' + e.message);
+    }
+}
+
+/**
+ * Hook for TspManager.findH97BindUserList() and findAllBindUserList()
+ * Returns all users from DB instead of calling the server
+ */
+function hookFindBindUserList() {
+    try {
+        // Hook findH97BindUserList
+        TspManager.findH97BindUserList.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceId, deviceType, restCallback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findH97BindUserList');
 
             try {
                 // Get all users from UserDbManager
                 const userDbManager = UserDbManager.getInstance(context);
                 const allUsers = userDbManager.getAllUsers();
 
-                logger.debug(DEBUG.HOOK_INSTALLED + 'Got ' + allUsers.size() + ' users from DB');
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Got ' + allUsers.size() + ' users from DB for findH97BindUserList');
 
                 // Create BindUserBean structure
                 const BindUserBean = Java.use('com.qinggan.tsp.models.account.BindUserBean');
@@ -1122,7 +1198,6 @@ function hookRequestBindUserList() {
 
                 // Convert each AccountInfoBean to BindUserInfo
                 for (let i = 0; i < allUsers.size(); i++) {
-                    //TODO: Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
                     const user = Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
                     const bindInfo = BindUserInfo.$new();
 
@@ -1144,47 +1219,104 @@ function hookRequestBindUserList() {
                 bindUserBean.setStatusMessage('成功');
                 bindUserBean.setData(data);
 
-                // Call callback with the user list
-                const ArrayList = Java.use('java.util.ArrayList');
-                const resultlist = ArrayList.$new();
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(bindUserBean, mockHeaders);
+                const restResponse = RestResponse.$new(mockResponse);
 
-                for (let i = 0; i < bindUserInfoList.size(); i++) {
-                    const info = bindUserInfoList.get(i);
+                // Invoke success callback
+                restCallback.success(bindUserBean, restResponse);
 
-                    // Create AccountInfoBean from BindUserInfo
-                    const accountInfo = AccountInfoBean.$new();
-                    accountInfo.setAccountId(info.getUserAccountId());
-                    accountInfo.setName(info.getUserName());
-                    accountInfo.setNumber(info.getMobilePhone());
-                    accountInfo.setIconPath(info.getAvatar());
-                    accountInfo.setOwner(info.getRelationShip() === 1);
-
-                    // Set default values for other fields
-                    accountInfo.setFaceId(-1);
-                    accountInfo.setSoundId(0);
-                    accountInfo.setUserid(1000 + i);
-                    accountInfo.setGuest(false);
-
-                    resultlist.add(accountInfo);
-                }
-
-                callback.callback(resultlist);
-                logger.debug(DEBUG.BIND_REQUEST_RECEIVED + 'callback invoked with ' + resultlist.size() + ' users');
+                logger.debug(DEBUG.USER_LIST_RETURNED + 'findH97BindUserList: ' + allUsers.size() + ' users');
 
             } catch (e) {
-                logger.error(ERROR.DIRECT_CALL_FAILED + 'requestBindUserList: ' + e.message);
+                logger.error(ERROR.HOOK_FAILED + 'findH97BindUserList: ' + e.message);
                 try {
-                    const ArrayList = Java.use('java.util.ArrayList');
-                    callback.callback(ArrayList.$new());
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    restCallback.failure(error);
                 } catch (err) {
-                    logger.error(ERROR.DIRECT_CALL_FAILED + 'IAccountResp.callback fallback: ' + err.message);
+                    logger.error(ERROR.DIRECT_CALL_FAILED + 'findH97BindUserList failure fallback: ' + err.message);
                 }
             }
         };
 
-        logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestBindUserList installed');
+        // Hook findAllBindUserList
+        TspManager.findAllBindUserList.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceId, deviceType, restCallback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findAllBindUserList');
+
+            try {
+                // Get all users from UserDbManager
+                const userDbManager = UserDbManager.getInstance(context);
+                const allUsers = userDbManager.getAllUsers();
+
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Got ' + allUsers.size() + ' users from DB for findAllBindUserList');
+
+                // Create BindUserBean structure (same as findH97BindUserList)
+                const BindUserBean = Java.use('com.qinggan.tsp.models.account.BindUserBean');
+                const DataBean = Java.use('com.qinggan.tsp.models.account.BindUserBean$DataBean');
+                const BindUserInfo = Java.use('com.qinggan.tsp.models.account.BindUserBean$BindUserInfo');
+
+                const data = DataBean.$new();
+                data.setCount(Java.cast(allUsers, 'java.util.List').size().toString());
+                data.setCarOwner(false);
+
+                const bindUserInfoList = Java.use('java.util.ArrayList').$new();
+
+                // Convert each AccountInfoBean to BindUserInfo
+                for (let i = 0; i < allUsers.size(); i++) {
+                    const user = Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
+                    const bindInfo = BindUserInfo.$new();
+
+                    bindInfo.setUserAccountId(user.getAccountId());
+                    bindInfo.setUserName(user.getName() || '');
+                    bindInfo.setMobilePhone(user.getNumber() || '');
+                    bindInfo.setNickname(user.getNumber() || '');
+                    bindInfo.setAvatar(user.getIconPath() || '');
+                    bindInfo.setRelationShip(user.isOwner() ? 1 : 0);
+
+                    bindUserInfoList.add(bindInfo);
+                }
+
+                data.setUserInfos(bindUserInfoList);
+
+                // Create BindUserBean response
+                const bindUserBean = BindUserBean.$new();
+                bindUserBean.setStatusCode('0');
+                bindUserBean.setStatusMessage('成功');
+                bindUserBean.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(bindUserBean, mockHeaders);
+                const restResponse = RestResponse.$new(mockResponse);
+
+                // Invoke success callback
+                restCallback.success(bindUserBean, restResponse);
+
+                logger.debug(DEBUG.USER_LIST_RETURNED + 'findAllBindUserList: ' + allUsers.size() + ' users');
+
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'findAllBindUserList: ' + e.message);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    restCallback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.DIRECT_CALL_FAILED + 'findAllBindUserList failure fallback: ' + err.message);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findH97BindUserList and findAllBindUserList installed');
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'LoginServiceInterfaceImpl.requestBindUserList: ' + e.message);
+        logger.error(ERROR.HOOK_FAILED + 'find/findAllBindUserList: ' + e.message);
     }
 }
 
@@ -1924,8 +2056,10 @@ function main() {
     initializeDefaultUser();
     // Hook QR code generation (no server required)
     hookGetQRRandomCode();
-    // Hook bind user list request
-    hookRequestBindUserList();
+    // Hook Tencent QR code generation for login flow (no server required)
+    hookGetTencentLoginQrCode();
+    // Hook bind user list requests (findH97BindUserList and findAllBindUserList) - return users from DB instead of server
+    hookFindBindUserList();
     // Hook Tencent password login encrypt - bypass server check for offline mode
     hookTencentPasswordLoginEncrypt();
     // Hook password check (use default password '0000' for offline mode)
