@@ -1,5 +1,6 @@
 import { Logger } from '../lib/logger.js';
 import { INFO, DEBUG, ERROR } from './user-mod-log.js';
+
 import {
     runAgent,
     loadConfig,
@@ -23,7 +24,6 @@ let broadcastReceiver = null;
 // Cache for user settings: Map<userId, Map<deviceType+type, value>>
 let userSettingsCache = new Map();
 let ActivityThread = null;
-let RefreshTokenUtils = null;
 let Response = null;
 let RestResponse = null;
 let TspManager = null;
@@ -51,6 +51,9 @@ function createRestCallback(successCb, failureCb) {
     const onFAILURE = failureCb || function (error) {
         logger.debug(DEBUG.CALLBACK_FAILURE + (error ? error.getMessage() : 'null'));
     };
+
+    let instance = null;
+
     try {
         const AnonymousRestCallback = Java.registerClass({
             name: 'ru.voboost.AnonymousRestCallback',
@@ -74,11 +77,16 @@ function createRestCallback(successCb, failureCb) {
                 },
             },
         });
+
+        instance = AnonymousRestCallback.$new();
+
     } catch (e) {
         logger.error(ERROR.REST_CALL_BACK_CREATE + e.message);
+        logger.error(e.stack);
         return null;
     }
-    return AnonymousRestCallback.$new();
+
+    return instance;
 }
 
 /**
@@ -190,6 +198,7 @@ function initializeDefaultUser() {
         }
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + e.message);
+        logger.error(e.stack);
     }
 
     logger.info(INFO.STARTED);
@@ -209,6 +218,7 @@ function createRandomQRCodeResp(dummyCode) {
         return response;
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'createRandomQRCodeResp: ' + e.message);
+        logger.error(e.stack);
         return null;
     }
 }
@@ -240,6 +250,7 @@ function createFakeJWT(payloadObj) {
         return jwt;
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'createFakeJWT: ' + e.message);
+        logger.error(e.stack);
         return '';
     }
 }
@@ -286,6 +297,7 @@ function createTencentLoginResult(userData) {
         return result;
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'createTencentLoginResult: ' + e.message);
+        logger.error(e.stack);
         return null;
     }
 }
@@ -341,6 +353,8 @@ function createTencentLoginResultFromAccountInfoBean(accountInfoBean) {
 
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'createTencentLoginResultFromAccountInfoBean: ' + e.message);
+        logger.error(e.stack);
+
         return null;
     }
 }
@@ -388,6 +402,7 @@ function generateAuthTokens(uid, aid) {
         };
     } catch (e) {
         logger.error(ERROR.TOKEN_GENERATION_FAILED + 'generateAuthTokens: ' + e.message);
+        logger.error(e.stack);
         return {
             access_token: '',
             refresh_token: ''
@@ -425,6 +440,7 @@ function generateNextUserId() {
         return userId;
     } catch (e) {
         logger.error(ERROR.USER_CREATE_FAILED + 'generateNextUserId: ' + e.message);
+        logger.error(e.stack);
         return 'user_001';
     }
 }
@@ -444,6 +460,7 @@ function checkUserInRoomDb(accountId, context) {
         return exists;
     } catch (e) {
         logger.error(ERROR.ROOM_DB_CHECK_FAILED + 'checkUserInRoomDb: ' + e.message);
+        logger.error(e.stack);
         return false;
     }
 }
@@ -464,6 +481,7 @@ function deleteUserFromRoomDb(accountId, context) {
         return true;
     } catch (e) {
         logger.error(ERROR.ROOM_DB_CHECK_FAILED + 'deleteUserFromRoomDb: ' + e.message);
+        logger.error(e.stack);
         return false;
     }
 }
@@ -483,7 +501,6 @@ function createAccountInfo(userId, userData) {
 
         info.setUserid(userData.qr_uid || 0);
         info.setAccountId(accountId);
-        info.setName();
         info.setGuest(false);
         info.setOwner(userData.is_owner || false);
         info.setName(userData.qr_nick || 'User');
@@ -494,6 +511,7 @@ function createAccountInfo(userId, userData) {
         return info;
     } catch (e) {
         logger.error(ERROR.ACCOUNT_INFO_FAILED + 'createAccountInfo: ' + e.message);
+        logger.error(e.stack);
         return null;
     }
 }
@@ -521,7 +539,8 @@ function createLoginToken(userData) {
         logger.debug(DEBUG.LOGIN_TOKEN_GENERATED + 'uid=' + (userData.qr_uid || 'unknown'));
         return token;
     } catch (e) {
-        logger.error(ERROR$1.LOGIN_TOKEN_FAILED + 'createLoginToken: ' + e.message);
+        logger.error(ERROR.LOGIN_TOKEN_FAILED + 'createLoginToken: ' + e.message);
+        logger.error(e.stack);
         return null;
     }
 }
@@ -544,6 +563,7 @@ function getCurrentAccountId(context) {
         return null;
     } catch (e) {
         logger.error(ERROR.ROOM_DB_CHECK_FAILED + 'getCurrentAccountId: ' + e.message);
+        logger.error(e.stack);
         return null;
     }
 }
@@ -571,7 +591,7 @@ function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, con
 
         // Use accessToken from loginToken or accountInfo
         const accessToken = loginToken.getAccessToken() || '';
-        const refreshToken = refreshToken = loginToken.getRefreshToken() || '';
+        const refreshToken = loginToken.getRefreshToken() || '';
 
         // Create user in Room DB
         instance.createUser(
@@ -591,6 +611,7 @@ function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, con
         return true;
     } catch (e) {
         logger.error(ERROR.DIRECT_CALL_FAILED + 'UserDbManager.createUser: ' + e.message);
+        logger.error(e.stack);
         return false;
     }
 }
@@ -744,6 +765,7 @@ function createUser(requestedUserId, filePath, token) {
                 }
             } catch (e) {
                 logger.debug(DEBUG.ROOM_DB_CHECK_FAILED + 'Using default is_owner: ' + isCarOwner);
+                logger.error(e.stack);
             }
 
             // Call createOrUpdateLocalAccountLock with HIGH-LEVEL AuthLoginResponseItem
@@ -767,12 +789,14 @@ function createUser(requestedUserId, filePath, token) {
                     logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'global token set for user: ' + userId);
                 } catch (e) {
                     logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'failed to set global token: ' + e.message);
+                    logger.error('Stack trace: ' + e.stack);
                 }
             } else {
                 logger.debug(DEBUG.ACCOUNT_INFO_FAILED + 'AccountInfo is null, loginSuccess skipped');
             }
         } catch (e) {
             logger.error(ERROR.DIRECT_CALL_FAILED + 'AfterLoginUtil.createOrUpdateLocalAccountLock: ' + e.message);
+            logger.error('Stack trace: ' + e.stack);
 
             // Fallback to LOW-LEVEL if HIGH-LEVEL fails
             logger.debug(ERROR.DIRECT_CALL_FAILED + 'Falling back to LOW-LEVEL user creation');
@@ -787,6 +811,7 @@ function createUser(requestedUserId, filePath, token) {
         return userId;
     } catch (e) {
         logger.error(ERROR.USER_CREATE_FAILED + e.message);
+        logger.error('Stack trace: ' + e.stack);
         return null;
     }
 }
@@ -818,6 +843,7 @@ function deleteUser(userId) {
         }
     } catch (e) {
         logger.error(ERROR.USER_DELETE_FAILED + e.message);
+        logger.error('Stack trace: ' + e.stack);
         return false;
     }
 }
@@ -899,6 +925,7 @@ function restoreUsers() {
                     logger.info(INFO.DIRECT_ACCOUNT_CREATION + userId + ' via HIGH-LEVEL flow');
                 } catch (e) {
                     logger.error(ERROR.DIRECT_CALL_FAILED + 'AfterLoginUtil.createOrUpdateLocalAccountLock: ' + e.message);
+                    logger.error('Stack trace: ' + e.stack);
 
                     // Fallback to LOW-LEVEL if HIGH-LEVEL fails
                     const accountInfo = createAccountInfo(userId, userData);
@@ -917,6 +944,7 @@ function restoreUsers() {
         return restored;
     } catch (e) {
         logger.error(ERROR.USER_RESTORE_FAILED + e.message);
+        logger.error('Stack trace: ' + e.stack);
         return [];
     }
 }
@@ -948,6 +976,7 @@ function handleListUsers() {
         return userList;
     } catch (e) {
         logger.error(ERROR.USER_LIST_FAILED + e.message);
+        logger.error('Stack trace: ' + e.stack);
         return [];
     }
 }
@@ -1005,6 +1034,7 @@ function registerBroadcastReceiver() {
                             }
                         } catch (e) {
                             logger.error(ERROR.BROADCAST_PARSE_FAILED + e.message);
+                            logger.error('Stack trace: ' + e.stack);
                         }
                     }
                 }]
@@ -1031,6 +1061,7 @@ function registerBroadcastReceiver() {
         }
     } catch (e) {
         logger.error(ERROR.BROADCAST_REGISTER_FAILED + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1046,6 +1077,7 @@ function unregisterBroadcastReceiver() {
         }
     } catch (e) {
         logger.error('Failed to unregister broadcast receiver: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1076,6 +1108,7 @@ function createTencentQRCodeResp(dummyQrText, dummyCookie, interval) {
         return response;
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'createTencentQRCodeResp: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
         return null;
     }
 }
@@ -1118,6 +1151,7 @@ function hookGetQRRandomCode() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getQRRandomCode');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.getQRRandomCode: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1161,6 +1195,7 @@ function hookGetTencentLoginQrCode() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getTencentLoginQrCode');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.getTencentLoginQrCode: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1232,6 +1267,7 @@ function hookFindBindUserList() {
 
             } catch (e) {
                 logger.error(ERROR.HOOK_FAILED + 'findH97BindUserList: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
                 try {
                     const error = RestError.$new();
                     error.setMessage(e.message);
@@ -1304,6 +1340,7 @@ function hookFindBindUserList() {
 
             } catch (e) {
                 logger.error(ERROR.HOOK_FAILED + 'findAllBindUserList: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
                 try {
                     const error = RestError.$new();
                     error.setMessage(e.message);
@@ -1317,6 +1354,7 @@ function hookFindBindUserList() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findH97BindUserList and findAllBindUserList installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'find/findAllBindUserList: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1353,6 +1391,7 @@ function hookRequestCheckPassword() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestCheckPassword installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'LoginServiceInterfaceImpl.requestCheckPassword: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1410,7 +1449,7 @@ function hookTencentPasswordLoginEncrypt() {
                 callback.success(tencentLoginResult, restResponse);
             });
 
-            logger.info(INFO.TENCENT_PASSWORD_LOGIN_SUCCESS + 'user=' + account + ', uid=' + userInfo.uid);
+            logger.info(INFO.TENCENT_PASSWORD_LOGIN_SUCCESS + 'user=' + account + ', uid=' + targetAccountInfo.getUserid());
 
         } catch (e) {
             logger.error(ERROR.TENCENT_PASSWORD_LOGIN_FAILED + e.message);
@@ -1454,8 +1493,8 @@ function hookGetScanQrCodeResult() {
                 const uid = defaultUserData.qr_uid || 0;
                 const aid = defaultUserData.account_id || 'unknown';
                 const tokens = generateAuthTokens(uid, aid)
-                defaultUserData.qr_token = tokens.qr_token;
-                defaultUserData.qr_refresh_token = tokens.qr_refresh_token;
+                defaultUserData.qr_token = tokens.access_token;
+                defaultUserData.qr_refresh_token = tokens.refresh_token;
 
                 // Build fake TencentLoginResult
                 const tencentLoginResult = createTencentLoginResult(defaultUserData);
@@ -1484,6 +1523,7 @@ function hookGetScanQrCodeResult() {
                 logger.info(INFO.EMULATING_QR + 'QR login emulated successfully — user will be created by app');
             } catch (e) {
                 logger.error(ERROR.HOOK_FAILED + 'getScanQrCodeResult: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
@@ -1499,6 +1539,7 @@ function hookGetScanQrCodeResult() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.getScanQrCodeResult: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1567,6 +1608,7 @@ function hookGetUserSettingPreference() {
                 logger.debug(DEBUG.SETTINGS_LOADED + 'callback invoked for: ' + type);
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + e.message);
+                logger.error('Stack trace: ' + e.stack);
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
@@ -1582,6 +1624,7 @@ function hookGetUserSettingPreference() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.getUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1650,6 +1693,7 @@ function hookGetNewUserSettingPreference() {
                 logger.debug(DEBUG.NEW_SETTINGS_GET + 'callback invoked for: ' + type);
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + e.message);
+                logger.error('Stack trace: ' + e.stack);
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
@@ -1665,6 +1709,7 @@ function hookGetNewUserSettingPreference() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.getNewUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1730,6 +1775,7 @@ function hookSyncDevice() {
                 logger.debug(DEBUG.SETTINGS_LOADED + 'syncDevice callback invoked');
             } catch (e) {
                 logger.error(ERROR.SERVER_REQUEST_FAILED + 'syncDevice: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
@@ -1745,6 +1791,7 @@ function hookSyncDevice() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.syncDevice');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.syncDevice: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1821,6 +1868,7 @@ function hookAddUserDeviceSettingPreference() {
                 logger.debug(DEBUG.SETTINGS_SAVED + 'callback invoked for device: ' + deviceId);
             } catch (e) {
                 logger.error(ERROR.SETTINGS_SAVE_FAILED + e.message);
+                logger.error('Stack trace: ' + e.stack);
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
@@ -1837,6 +1885,7 @@ function hookAddUserDeviceSettingPreference() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.addUserDeviceSettingPreference');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.addUserDeviceSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1909,6 +1958,7 @@ function hookAddUserSettingPreference() {
                 logger.debug(DEBUG.SETTINGS_SAVED + 'callback invoked for: ' + deviceType + ':' + type);
             } catch (e) {
                 logger.error(ERROR.SETTINGS_SAVE_FAILED + e.message);
+                logger.error('Stack trace: ' + e.stack);
 
                 // Fallback: try to invoke failure on the passed callback
                 if (callback) {
@@ -1924,6 +1974,7 @@ function hookAddUserSettingPreference() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.addUserSettingPreference');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TspManager.addUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -1985,6 +2036,7 @@ function hookTencentQRLoginSuccess() {
                 return result;
             } catch (e) {
                 logger.error('Error in tencentQRLoginSuccess hook: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
                 // Fallback to original
                 return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
             }
@@ -1993,40 +2045,12 @@ function hookTencentQRLoginSuccess() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'TencentLoginAfterUtil.tencentQRLoginSuccess');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'TencentLoginAfterUtil.tencentQRLoginSuccess: ' + e.message);
-    }
-}
-
-/**
- * Hooks RefreshTokenUtils to bypass server connectivity check and prevent blocking
- */
-function hookRefreshTokenUtils() {
-    try {
-
-        // Hook setTspConnect to always set isTspConnect = true
-        RefreshTokenUtils.setTspConnect.implementation = function (isConnected) {
-            const JavaBoolean = Java.use('java.lang.Boolean');
-            this.isTspConnect.value = JavaBoolean.$new(true);
-            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'setTspConnect forced to true');
-        };
-
-        // Hook autoLogin and refreshToken to do nothing (no server needed)
-        RefreshTokenUtils.autoLogin.overload('boolean', 'com.qinggan.tsp.models.auth.AuthLoginResponseItem').implementation = function (isRefreshToken, item) {
-            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin skipped (no server)');
-        };
-
-        RefreshTokenUtils.refreshToken.implementation = function () {
-            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken skipped (no server)');
-        };
-
-        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'RefreshTokenUtils hooks installed');
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
+        logger.error(e.stack);
     }
 }
 
 function init() {
     ActivityThread = Java.use('android.app.ActivityThread');
-    RefreshTokenUtils = Java.use('com.qinggan.app.remote.utils.biz.RefreshTokenUtils');
     Response = Java.use('retrofit2.Response');
     RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
     TspManager = Java.use('com.qinggan.tsp.TspManager');
@@ -2041,7 +2065,6 @@ function init() {
     TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
 
     context = ActivityThread.currentApplication().getApplicationContext();
-    RefreshTokenUtils.getInstance(context).setTspConnect(true);
 }
 
 /**
@@ -2074,8 +2097,6 @@ function main() {
     // Hook settings load methods (return cached settings instead of calling server)
     hookGetUserSettingPreference();
     hookGetNewUserSettingPreference();
-    // Hook RefreshTokenUtils.setTspConnect to bypass server connectivity check
-    hookRefreshTokenUtils();
     // Hook TencentLoginAfterUtil for intercepting QR login flow and injecting custom user data
     hookTencentQRLoginSuccess();
     // Register Broadcast Receiver for user management commands
