@@ -10,6 +10,8 @@ import {
     loadUserConfig,
     listUsers,
     initDefaultUser,
+    getAndroidContext,
+    scheduleOnMainThreadSafe,
 } from '../lib/utils.js';
 
 // === Broadcast Intent commands ===
@@ -448,10 +450,9 @@ function generateNextUserId() {
 /**
  * Checks if user account exists in Room DB via UserDbManager
  * @param {string} accountId - Account ID to check
- * @param {Object} context - Android Context for UserDbManager.getInstance()
  * @returns {boolean} True if user exists in DB
  */
-function checkUserInRoomDb(accountId, context) {
+function checkUserInRoomDb(accountId) {
     try {
         const instance = UserDbManager.getInstance(context);
         const result = instance.getAccountByAccountId(accountId);
@@ -468,10 +469,9 @@ function checkUserInRoomDb(accountId, context) {
 /**
  * Deletes user account from Room DB via UserDbManager
  * @param {string} accountId - Account ID to delete
- * @param {Object} context - Android Context for UserDbManager.getInstance()
  * @returns {boolean} True if successful
  */
-function deleteUserFromRoomDb(accountId, context) {
+function deleteUserFromRoomDb(accountId) {
     try {
         const instance = UserDbManager.getInstance(context);
 
@@ -547,10 +547,9 @@ function createLoginToken(userData) {
 
 /**
  * Gets the account ID of the currently active user from Room DB
- * @param {Object} context - Android Context for UserDbManager.getInstance()
  * @returns {string|null} Account ID of current user or null if not found
  */
-function getCurrentAccountId(context) {
+function getCurrentAccountId() {
     try {
         const instance = UserDbManager.getInstance(context);
         const currentAccount = instance.getCurrentAccount();
@@ -574,10 +573,9 @@ function getCurrentAccountId(context) {
  * which has a different signature and requires AuthLoginResponseItem
  * @param {Object} accountInfo - AccountInfo Java instance with user data
  * @param {string} userId - User ID for logging
- * @param {Object} context - Android Context for UserDbManager.getInstance()
  * @returns {boolean} True if successful
  */
-function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context) {
+function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
     try {
         const instance = UserDbManager.getInstance(context);
 
@@ -804,7 +802,7 @@ function createUser(requestedUserId, filePath, token) {
             const loginToken = createLoginToken(userData);
 
             if (accountInfo && loginToken) {
-                callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context);
+                callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId);
             }
         }
 
@@ -826,7 +824,7 @@ function deleteUser(userId) {
         // Get account_id for Room DB lookup
         const accountId = 'local_' + userId.replace('user_', '');
         // Delete from Room DB first
-        deleteUserFromRoomDb(accountId, context);
+        deleteUserFromRoomDb(accountId);
 
         // Delete file
         const javaFile = Java.use('java.io.File');
@@ -875,7 +873,7 @@ function restoreUsers() {
                 const accountId = 'local_' + userId.replace('user_', '');
 
                 // Check Room DB for existing user
-                const existsInDb = checkUserInRoomDb(accountId, context);
+                const existsInDb = checkUserInRoomDb(accountId);
 
                 if (existsInDb) {
                     logger.debug(DEBUG.RESTORE_USER_SKIPPING + userId);
@@ -932,7 +930,7 @@ function restoreUsers() {
                     const loginToken = createLoginToken(userData);
 
                     if (accountInfo && loginToken) {
-                        callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId, context);
+                        callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId);
                     }
                 }
 
@@ -1205,79 +1203,6 @@ function hookGetTencentLoginQrCode() {
  */
 function hookFindBindUserList() {
     try {
-        // Hook findH97BindUserList
-        TspManager.findH97BindUserList.overload(
-            'java.lang.String',
-            'java.lang.String',
-            'com.qinggan.tsp.restmiddle.RestCallback'
-        ).implementation = function (deviceId, deviceType, restCallback) {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findH97BindUserList');
-
-            try {
-                // Get all users from UserDbManager
-                const userDbManager = UserDbManager.getInstance(context);
-                const allUsers = userDbManager.getAllUsers();
-
-                logger.debug(DEBUG.HOOK_INSTALLED + 'Got ' + allUsers.size() + ' users from DB for findH97BindUserList');
-
-                // Create BindUserBean structure
-                const BindUserBean = Java.use('com.qinggan.tsp.models.account.BindUserBean');
-                const DataBean = Java.use('com.qinggan.tsp.models.account.BindUserBean$DataBean');
-                const BindUserInfo = Java.use('com.qinggan.tsp.models.account.BindUserBean$BindUserInfo');
-
-                const data = DataBean.$new();
-                data.setCount(Java.cast(allUsers, 'java.util.List').size().toString());
-                data.setCarOwner(false);
-
-                const bindUserInfoList = Java.use('java.util.ArrayList').$new();
-
-                // Convert each AccountInfoBean to BindUserInfo
-                for (let i = 0; i < allUsers.size(); i++) {
-                    const user = Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
-                    const bindInfo = BindUserInfo.$new();
-
-                    bindInfo.setUserAccountId(user.getAccountId());
-                    bindInfo.setUserName(user.getName() || '');
-                    bindInfo.setMobilePhone(user.getNumber() || '');
-                    bindInfo.setNickname(user.getNumber() || '');
-                    bindInfo.setAvatar(user.getIconPath() || '');
-                    bindInfo.setRelationShip(user.isOwner() ? 1 : 0);
-
-                    bindUserInfoList.add(bindInfo);
-                }
-
-                data.setUserInfos(bindUserInfoList);
-
-                // Create BindUserBean response
-                const bindUserBean = BindUserBean.$new();
-                bindUserBean.setStatusCode('0');
-                bindUserBean.setStatusMessage('成功');
-                bindUserBean.setData(data);
-
-                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
-                const headersBuilder = HeadersBuilder.$new();
-                const mockHeaders = headersBuilder.build();
-                const mockResponse = Response.success(bindUserBean, mockHeaders);
-                const restResponse = RestResponse.$new(mockResponse);
-
-                // Invoke success callback
-                restCallback.success(bindUserBean, restResponse);
-
-                logger.debug(DEBUG.USER_LIST_RETURNED + 'findH97BindUserList: ' + allUsers.size() + ' users');
-
-            } catch (e) {
-                logger.error(ERROR.HOOK_FAILED + 'findH97BindUserList: ' + e.message);
-                logger.error('Stack trace: ' + e.stack);
-                try {
-                    const error = RestError.$new();
-                    error.setMessage(e.message);
-                    restCallback.failure(error);
-                } catch (err) {
-                    logger.error(ERROR.DIRECT_CALL_FAILED + 'findH97BindUserList failure fallback: ' + err.message);
-                }
-            }
-        };
-
         // Hook findAllBindUserList
         TspManager.findAllBindUserList.overload(
             'java.lang.String',
@@ -1287,9 +1212,21 @@ function hookFindBindUserList() {
             logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findAllBindUserList');
 
             try {
+                const restCallbackClass = Java.use('com.qinggan.tsp.restmiddle.RestCallback');
+                let retainedCallback = Java.retain(Java.cast(restCallback, restCallbackClass))
+
                 // Get all users from UserDbManager
                 const userDbManager = UserDbManager.getInstance(context);
                 const allUsers = userDbManager.getAllUsers();
+
+                // Проверка на null
+                if (!allUsers) {
+                    logger.error('getAllUsers() returned null');
+                    const error = RestError.$new();
+                    error.setMessage('No users found');
+                    retainedCallback.failure(error);
+                    return;
+                }
 
                 logger.debug(DEBUG.HOOK_INSTALLED + 'Got ' + allUsers.size() + ' users from DB for findAllBindUserList');
 
@@ -1299,17 +1236,27 @@ function hookFindBindUserList() {
                 const BindUserInfo = Java.use('com.qinggan.tsp.models.account.BindUserBean$BindUserInfo');
 
                 const data = DataBean.$new();
-                data.setCount(Java.cast(allUsers, 'java.util.List').size().toString());
+                // Исправлено: allUsers уже имеет метод size(), каст не нужен
+                data.setCount(allUsers.size().toString());
                 data.setCarOwner(false);
 
                 const bindUserInfoList = Java.use('java.util.ArrayList').$new();
 
                 // Convert each AccountInfoBean to BindUserInfo
                 for (let i = 0; i < allUsers.size(); i++) {
-                    const user = Java.cast(allUsers.get(i), Java.use('com.qinggan.app.login.AccountInfoBean'));
+                    const userObj = allUsers.get(i);
+
+                    // Проверка на null
+                    if (!userObj) {
+                        logger.debug('Skipping null user at index ' + i);
+                        continue;
+                    }
+
+                    // Исправлено: правильный синтаксис Java.cast с Java.use()
+                    const user = Java.cast(userObj, Java.use('com.qinggan.app.login.AccountInfoBean'));
                     const bindInfo = BindUserInfo.$new();
 
-                    bindInfo.setUserAccountId(user.getAccountId());
+                    bindInfo.setUserAccountId(user.getAccountId() || '');
                     bindInfo.setUserName(user.getName() || '');
                     bindInfo.setMobilePhone(user.getNumber() || '');
                     bindInfo.setNickname(user.getNumber() || '');
@@ -1334,7 +1281,13 @@ function hookFindBindUserList() {
                 const restResponse = RestResponse.$new(mockResponse);
 
                 // Invoke success callback
-                restCallback.success(bindUserBean, restResponse);
+                scheduleOnMainThreadSafe(() => {
+                    try {
+                        retainedCallback.success(bindUserBean, restResponse);
+                    } finally {
+                        retainedCallback = null;
+                    }
+                });
 
                 logger.debug(DEBUG.USER_LIST_RETURNED + 'findAllBindUserList: ' + allUsers.size() + ' users');
 
@@ -1344,9 +1297,11 @@ function hookFindBindUserList() {
                 try {
                     const error = RestError.$new();
                     error.setMessage(e.message);
-                    restCallback.failure(error);
+                    retainedCallback.failure(error);
+
                 } catch (err) {
                     logger.error(ERROR.DIRECT_CALL_FAILED + 'findAllBindUserList failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
                 }
             }
         };
@@ -1558,7 +1513,7 @@ function hookGetUserSettingPreference() {
 
             try {
                 // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
+                const accountId = getCurrentAccountId();
                 let userId = null;
 
                 if (accountId) {
@@ -1643,7 +1598,7 @@ function hookGetNewUserSettingPreference() {
 
             try {
                 // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
+                const accountId = getCurrentAccountId();
                 let userId = null;
 
                 if (accountId) {
@@ -1731,7 +1686,7 @@ function hookSyncDevice() {
 
             try {
                 // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
+                const accountId = getCurrentAccountId();
                 let userId = null;
 
                 if (accountId) {
@@ -1811,7 +1766,7 @@ function hookAddUserDeviceSettingPreference() {
 
             try {
                 // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
+                const accountId = getCurrentAccountId();
                 let userId = null;
 
                 if (accountId) {
@@ -1905,7 +1860,7 @@ function hookAddUserSettingPreference() {
 
             try {
                 // Get current user ID from Room DB
-                const accountId = getCurrentAccountId(context);
+                const accountId = getCurrentAccountId();
                 let userId = null;
 
                 if (accountId) {
@@ -2064,7 +2019,7 @@ function init() {
     TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
     TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
 
-    context = ActivityThread.currentApplication().getApplicationContext();
+    context = getAndroidContext(logger);
 }
 
 /**
