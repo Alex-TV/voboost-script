@@ -1,0 +1,17 @@
+{
+    "qr_uid": 1002,
+    "qr_mobile": "+79000000001",
+    "qr_nick": "User 2",
+    "account_id": "local_user_2",
+    "is_owner": false,
+    "settings": {
+        "driving_mode": 1,
+        "seat_position": {
+            "driverSeatBack": 90,
+            "driverSeatSlide": 60,
+            "driverSeatHeight": 40,
+            "driverSeatAngle": 10
+        },
+        "device_settings": {}
+    }
+}

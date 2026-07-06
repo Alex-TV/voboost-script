@@ -7,6 +7,7 @@ export const INFO = {
     DEFAULT_USER_INIT: 'Default user initialized',
     CALLBACK_INVOKED: 'Callback invoked:',
     BROADCAST_REGISTERED: 'Broadcast receiver registered:',
+    ACCOUNT_INFO_QUERIED: 'Account info queried (local):',
     USER_CREATED: 'User created:',
     USER_DELETED: 'User deleted:',
     USERS_RESTORED: 'Users restored:',
@@ -62,6 +63,8 @@ export const INFO = {
 
 export const DEBUG = {
     HOOK_INSTALLED: 'Hook installed for method:',
+    ACCOUNT_INFO_QUERIED: 'Account info queried (local):',
+    QUERY_ACCOUNT_INFO_RETURNING: 'queryAccountInfo returning data for accountId:',
     QR_CODE_GENERATED: 'QR code generated:',
     QR_CODE_SCANNED: 'QR code scanned (emulated):',
     QR_LOGIN_SUCCESS: 'QR login flow completed:',
