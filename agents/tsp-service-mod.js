@@ -4,10 +4,12 @@ import {
     saveUserConfig,
     loadUserConfig,
     getCurrentAccountId,
+    initDefaultUser,
     USER_CONFIG_DIR,
 } from '../lib/utils.js';
 
 const logger = new Logger('tsp-service-mod');
+let defaultUserData = null;
 let RefreshTokenUtils = null;
 let ActivityThread = null;
 let TspManager = null;
@@ -18,6 +20,93 @@ function forceIsTspConnectTrue() {
     const BooleanClass = Java.use('java.lang.Boolean');
     RefreshTokenUtils.isTspConnect.value = BooleanClass.$new(true);
     logger.debug(DEBUG.FORCE_TRUE + 'isTspConnect forced to true');
+}
+
+/**
+ * Initializes the default user data from template file
+ */
+function initializeDefaultUser() {
+    logger.info(INFO.STARTING);
+
+    try {
+        // Load default user from template
+        defaultUserData = initDefaultUser(logger);
+
+        if (defaultUserData) {
+            logger.debug(DEBUG.DEFAULT_USER_LOADED + JSON.stringify(defaultUserData));
+
+            // Save default user config for user ID 1
+            saveUserConfig('1', defaultUserData, logger);
+            logger.info(INFO.DEFAULT_USER_INIT);
+        } else {
+            logger.error(ERROR.DEFAULT_USER_LOAD_FAILED + DEFAULT_USER_FILE);
+        }
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + e.message);
+        logger.error(e.stack);
+    }
+
+    logger.info(INFO.STARTED);
+}
+
+/**
+ * Creates a fake TencentLoginResult Java object from user data
+ * This object mimics the real server response for QR login
+ * @param {Object} userData - User data from default-user.json
+ * @returns {Object} TencentLoginResult Java instance
+ */
+function createTencentLoginResult(userData) {
+    try {
+        const result = TencentLoginResult.$new();
+        result.statusCode.value = '0';
+        result.statusMessage.value = 'success';
+
+        const data = TencentDataBean.$new();
+        // Поля в Java классе называются без подчеркивания: accesstoken, refreshtoken
+        data.accesstoken.value = userData.qr_token;
+        data.refreshtoken.value = userData.qr_refresh_token;
+        data.cookie.value = userData.qr_cookie;
+
+        const userInfo = TencenUserInfoBean.$new();
+        userInfo.uid.value = userData.qr_uid;
+        userInfo.mobilePhone.value = userData.qr_mobile;
+        userInfo.aid.value = userData.account_id;
+
+        if (userData.qr_nick) {
+            userInfo.nickName.value = userData.qr_nick;
+            userInfo.userName.value = userData.qr_nick;
+        }
+
+        if (userData.avatar) {
+            userInfo.avatar.value = userData.avatar;
+        }
+
+        userInfo.isQC.value = null;
+        userInfo.userSeq.value = null;
+
+        data.userInfo = userInfo;
+        result.data = data;
+
+        logger.debug(DEBUG.QR_RESULT_BUILT + 'uid=' + userData.qr_uid);
+        return result;
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'createTencentLoginResult: ' + e.message);
+        logger.error(e.stack);
+        return null;
+    }
+}
+
+// === TspManager hooks ===
+
+/**
+ * Creates BaseBean success response object
+ */
+function createBaseBeanSuccess() {
+    const BaseBean = Java.use('com.qinggan.tsp.models.BaseBean');
+    const bean = BaseBean.$new();
+    bean.setStatusCode('0');
+    bean.setStatusMessage('ok');
+    return bean;
 }
 
 function hookSetTspConnect() {
@@ -57,19 +146,6 @@ function hookRefreshToken() {
     }
 }
 
-// === TspManager hooks ===
-
-/**
- * Creates BaseBean success response object
- */
-function createBaseBeanSuccess() {
-    const BaseBean = Java.use('com.qinggan.tsp.models.BaseBean');
-    const bean = BaseBean.$new();
-    bean.setStatusCode('0');
-    bean.setStatusMessage('ok');
-    return bean;
-}
-
 /**
  * Hook for TspManager.getQRRandomCode - returns dummy QR code
  */
@@ -81,18 +157,32 @@ function hookGetQRRandomCode() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (vin, pdsn, restCallback) {
             logger.debug(DEBUG.HOOK + 'TspManager.getQRRandomCode');
+            try {
+                const RandomQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.RandomQRCodeResp');
+                const response = RandomQRCodeResp.$new();
+                response.setRandomCode('123456');
 
-            const RandomQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.RandomQRCodeResp');
-            const response = RandomQRCodeResp.$new();
-            response.setRandomCode('123456');
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
 
-            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
-            const headersBuilder = HeadersBuilder.$new();
-            const mockHeaders = headersBuilder.build();
-            const mockResponse = Response.success(response, mockHeaders);
-            const restResp = RestResponse.$new(mockResponse);
+                restCallback.success(response, restResp);
 
-            restCallback.success(response, restResp);
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getQRRandomCode: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getQRRandomCode failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.getQRRandomCode installed');
@@ -111,28 +201,41 @@ function hookGetTencentLoginQrCode() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (vin, restCallback) {
             logger.debug(DEBUG.HOOK + 'TspManager.getTencentLoginQrCode');
+            try {
+                const TencentQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp');
+                const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp$DataBean');
 
-            const TencentQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp');
-            const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp$DataBean');
+                const response = TencentQRCodeResp.$new();
+                response.setStatusCode('0');
+                response.setStatusMessage('success');
 
-            const response = TencentQRCodeResp.$new();
-            response.setStatusCode('0');
-            response.setStatusMessage('success');
+                const data = DataBean.$new();
+                data.setQrText('voboost_qr_' + Date.now());
+                data.setCookie('dummy_cookie_' + Date.now());
+                data.setInterval(3);
 
-            const data = DataBean.$new();
-            data.setQrText('voboost_qr_' + Date.now());
-            data.setCookie('dummy_cookie_' + Date.now());
-            data.setInterval(3);
+                response.setData(data);
 
-            response.setData(data);
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
 
-            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
-            const headersBuilder = HeadersBuilder.$new();
-            const mockHeaders = headersBuilder.build();
-            const mockResponse = Response.success(response, mockHeaders);
-            const restResp = RestResponse.$new(mockResponse);
+                restCallback.success(response, restResp);
 
-            restCallback.success(response, restResp);
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getTencentLoginQrCode: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getTencentLoginQrCode failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.getTencentLoginQrCode installed');
@@ -153,8 +256,9 @@ function hookFindBindUserList() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (deviceId, deviceType, restCallback) {
             logger.debug(DEBUG.HOOK + 'TspManager.findAllBindUserList');
-
             try {
+                const restCallbackClass = Java.use('com.qinggan.tsp.restmiddle.RestCallback');
+                let retainedCallback = Java.retain(Java.cast(restCallback, restCallbackClass))
                 // Get all users from JSON files
                 const javaFile = Java.use('java.io.File');
                 const dir = javaFile.$new(USER_CONFIG_DIR);
@@ -220,16 +324,32 @@ function hookFindBindUserList() {
                 const mockResponse = Response.success(response, mockHeaders);
                 const restResp = RestResponse.$new(mockResponse);
 
-                restCallback.success(response, restResp);
+                scheduleOnMainThreadSafe(() => {
+                    try {
+                        retainedCallback.success(response, restResp);
+                    } finally {
+                        retainedCallback = null;
+                    }
+                });
 
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + 'findAllBindUserList: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'findAllBindUserList failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
             }
         };
 
-        logger.debug(DEBUG.HOOK + 'TspManager.findAllBindUserList and findH97BindUserList installed');
+        logger.debug(DEBUG.HOOK + 'TspManager.findAllBindUserList installed');
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'findAll/findH97BindUserList: ' + e.message);
+        logger.error(ERROR.HOOK_FAILED + 'findAll: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -245,42 +365,56 @@ function hookTencentPasswordLoginEncrypt() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (vin, phone, password, callback) {
             logger.debug(DEBUG.HOOK + 'TspManager.tencentPasswordLoginEncrypt');
+            try {
+                const TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
+                const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
+                const UserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
 
-            const TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
-            const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
-            const UserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
+                const result = TencentLoginResult.$new();
+                result.setStatusCode('0');
+                result.setStatusMessage('success');
 
-            const result = TencentLoginResult.$new();
-            result.setStatusCode('0');
-            result.setStatusMessage('success');
+                const data = DataBean.$new();
+                data.setAccesstoken('fake_access_token_' + Date.now());
+                data.setRefreshtoken('fake_refresh_token_' + Date.now());
+                data.setCookie('');
 
-            const data = DataBean.$new();
-            data.setAccesstoken('fake_access_token_' + Date.now());
-            data.setRefreshtoken('fake_refresh_token_' + Date.now());
-            data.setCookie('');
+                const userInfo = UserInfoBean.$new();
+                userInfo.setUid(1001);
+                userInfo.setMobilePhone(phone);
+                userInfo.setAid('local_001');
+                userInfo.setNickName('User');
+                userInfo.setUserName('User');
 
-            const userInfo = UserInfoBean.$new();
-            userInfo.setUid(1001);
-            userInfo.setMobilePhone(phone);
-            userInfo.setAid('local_001');
-            userInfo.setNickName('User');
-            userInfo.setUserName('User');
+                data.setUserInfo(userInfo);
+                result.setData(data);
 
-            data.setUserInfo(userInfo);
-            result.setData(data);
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(result, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
 
-            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
-            const headersBuilder = HeadersBuilder.$new();
-            const mockHeaders = headersBuilder.build();
-            const mockResponse = Response.success(result, mockHeaders);
-            const restResp = RestResponse.$new(mockResponse);
+                callback.success(result, restResp);
 
-            callback.success(result, restResp);
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'tencentPasswordLoginEncrypt: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'tencentPasswordLoginEncrypt failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.tencentPasswordLoginEncrypt installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'tencentPasswordLoginEncrypt: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -296,33 +430,47 @@ function hookSyncDevice() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (softwareVersion, hardwareVersion, engineCode, callback) {
             logger.debug(DEBUG.HOOK + 'TspManager.syncDevice');
+            try {
+                const SyncDeviceResponse = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse');
+                const HeaderBean = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse$HeaderBean');
+                const BodyBean = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse$BodyBean');
 
-            const SyncDeviceResponse = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse');
-            const HeaderBean = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse$HeaderBean');
-            const BodyBean = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse$BodyBean');
+                const response = SyncDeviceResponse.$new();
+                const header = HeaderBean.$new();
+                const body = BodyBean.$new();
 
-            const response = SyncDeviceResponse.$new();
-            const header = HeaderBean.$new();
-            const body = BodyBean.$new();
+                body.setFlag('0');
+                body.setMsg('ok');
 
-            body.setFlag('0');
-            body.setMsg('ok');
+                response.setHeader(header);
+                response.setBody(body);
 
-            response.setHeader(header);
-            response.setBody(body);
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
 
-            const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
-            const headersBuilder = HeadersBuilder.$new();
-            const mockHeaders = headersBuilder.build();
-            const mockResponse = Response.success(response, mockHeaders);
-            const restResp = RestResponse.$new(mockResponse);
+                callback.success(response, restResp);
 
-            callback.success(response, restResp);
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'syncDevice: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'syncDevice failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.syncDevice installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'syncDevice: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -338,7 +486,6 @@ function hookAddUserDeviceSettingPreference() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (deviceId, type, value, callback) {
             logger.debug(DEBUG.HOOK + 'TspManager.addUserDeviceSettingPreference');
-
             try {
                 const accountId = getCurrentAccountId();
                 let userId = null;
@@ -383,12 +530,22 @@ function hookAddUserDeviceSettingPreference() {
 
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserDeviceSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserDeviceSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
             }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.addUserDeviceSettingPreference installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'addUserDeviceSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -404,7 +561,6 @@ function hookAddUserSettingPreference() {
             'com.qinggan.tsp.restmiddle.RestCallback'
         ).implementation = function (deviceType, type, content, callback) {
             logger.debug(DEBUG.HOOK + 'TspManager.addUserSettingPreference');
-
             try {
                 const accountId = getCurrentAccountId();
                 let userId = null;
@@ -445,12 +601,23 @@ function hookAddUserSettingPreference() {
 
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
             }
+
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.addUserSettingPreference installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'addUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -519,12 +686,22 @@ function hookGetUserSettingPreference() {
 
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getUserSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getUserSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
             }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.getUserSettingPreference installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'getUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -594,12 +771,22 @@ function hookGetNewUserSettingPreference() {
 
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getNewUserSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getNewUserSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
             }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.getNewUserSettingPreference installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'getNewUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -657,12 +844,97 @@ function hookQueryAccountInfo() {
 
             } catch (e) {
                 logger.error(ERROR.HOOK_FAILED + 'getAccountInfo: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getAccountInfo failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
             }
         };
 
         logger.debug(DEBUG.HOOK + 'TspManager.getAccountInfo installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'getAccountInfo: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.getScanQrCodeResult - emulates QR code scanning
+ * Returns a fake TencentLoginResult with eternal JWT tokens instead of calling the server
+ * This is the KEY hook that enables offline user creation
+ */
+function hookGetScanQrCodeResult() {
+    try {
+        // getScanQrCodeResult(String vin, String cookie, RestCallback<TencentLoginResult> callback)
+        TspManager.getScanQrCodeResult.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (vin, cookie, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
+
+            try {
+                if (!defaultUserData) {
+                    logger.error(ERROR.DEFAULT_USER_LOAD_FAILED);
+                    return;
+                }
+
+                logger.info(INFO.EMULATING_QR + defaultUserData.qr_nick);
+
+                // Generate both tokens using unified function
+                const uid = defaultUserData.qr_uid || 0;
+                const aid = defaultUserData.account_id || 'unknown';
+                const tokens = generateAuthTokens(uid, aid)
+                defaultUserData.qr_token = tokens.access_token;
+                defaultUserData.qr_refresh_token = tokens.refresh_token;
+
+                // Build fake TencentLoginResult
+                const tencentLoginResult = createTencentLoginResult(defaultUserData);
+                if (!tencentLoginResult) {
+                    logger.error(ERROR.HOOK_FAILED + 'Failed to create TencentLoginResult');
+                    return;
+                }
+
+                // Create okhttp3.Headers using Builder (required by Response.success)
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+
+                // Create RestResponse wrapper from a mock Retrofit Response with non-null headers
+                const mockResponse = Response.success(tencentLoginResult, mockHeaders);
+                const restResponse = RestResponse.$new(mockResponse);
+
+                // Use Java.cast to ensure correct type matching for onResponse
+                callback.success(tencentLoginResult, restResponse);
+
+                logger.info(INFO.EMULATING_QR + 'QR login emulated successfully — user will be created by app');
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'getScanQrCodeResult: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+
+                // Fallback: try to invoke failure on the passed callback
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getScanQrCodeResult failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+
+            // Don't call original method - we handle it locally
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getScanQrCodeResult');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'TspManager.getScanQrCodeResult: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -682,6 +954,9 @@ function init() {
 function main() {
     logger.info(INFO.STARTING);
     init();
+
+    // Initialize default user first
+    initializeDefaultUser();
 
     hookSetTspConnect();
     hookAutoLogin();
