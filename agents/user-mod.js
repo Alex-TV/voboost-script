@@ -2,16 +2,19 @@
 import { INFO, DEBUG, ERROR } from './user-mod-log.js';
 
 import {
-    runAgent,
-    loadConfig,
     DEFAULT_USER_FILE,
     USER_CONFIG_DIR,
+    USER_CONFIG_EXTENSION,
+    runAgent,
+    loadConfig,
     saveUserConfig,
     loadUserConfig,
-    listUsers,
     initDefaultUser,
     getAndroidContext,
     scheduleOnMainThreadSafe,
+    createFakeJWT,
+    generateAuthTokens,
+
 } from '../lib/utils.js';
 
 // === Broadcast Intent commands ===
@@ -38,6 +41,7 @@ let LoginService = null;
 let TencentLoginResult = null;
 let TencentDataBean = null;
 let TencenUserInfoBean = null;
+let RefreshTokenUtils = null;
 let context = null;
 
 /**
@@ -87,89 +91,6 @@ function createRandomQRCodeResp(dummyCode) {
 }
 
 /**
- * Creates a fake JWT token string from a payload object
- * Uses Base64 encoding with a fake signature (HS256 algorithm header)
- * @param {Object} payloadObj - JWT payload as a plain JavaScript object
- * @returns {string} Fake JWT token string (header.payload.signature)
- */
-function createFakeJWT(payloadObj) {
-    try {
-        const Base64 = Java.use('android.util.Base64');
-        const String = Java.use('java.lang.String');
-
-        const Header = { alg: 'HS256', typ: 'JWT' };
-
-        const headerBytes = String.$new(JSON.stringify(Header)).getBytes('UTF-8');
-        const headerB64Bytes = Base64.encode(headerBytes, 2); // 2 = NO_WRAP
-        const headerB64 = String.$new(headerB64Bytes);
-
-        const payloadBytes = String.$new(JSON.stringify(payloadObj)).getBytes('UTF-8');
-        const payloadB64Bytes = Base64.encode(payloadBytes, 2); // 2 = NO_WRAP
-        const payloadB64 = String.$new(payloadB64Bytes);
-
-        const jwt = headerB64 + '.' + payloadB64 + '.' + 'fake_signature';
-        logger.debug(DEBUG.QR_TOKEN_CREATED + payloadObj.uid);
-
-        return jwt;
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'createFakeJWT: ' + e.message);
-        logger.error(e.stack);
-        return '';
-    }
-}
-
-/**
- * Generates authentication JWT tokens (access_token, refresh_token) for AuthLoginResponseItem
- * These tokens must contain TokenUserInfo fields: uid, aid, lid, lty, did, dty, jti, rti, exp
- * @param {Object} userData - User data with qr_uid and account_id
- * @returns {Object} Object with access_token and refresh_token
- */
-function generateAuthTokens(uid, aid) {
-    try {
-        // TokenUserInfo payload: uid, aid, lid, lty, did, dty, jti, rti, exp
-        const farFuture = 9999999999;
-
-        // Access token - shorter expiration for demo
-        const accessTokenPayload = {
-            exp: farFuture,
-            uid: uid,
-            aid: aid,
-            lid: 'pateo',
-            lty: 1,
-            did: '0000000000000000',
-            dty: 0,
-            jti: 'jwt-' + Date.now(),
-            rti: 'refresh-' + Date.now()
-        };
-
-        // Refresh token - eternal
-        const refreshTokenPayload = {
-            exp: farFuture,
-            uid: uid,
-            aid: aid,
-            lid: 'pateo',
-            lty: 1,
-            did: '0000000000000000',
-            dty: 0,
-            jti: 'refresh-jwt-' + Date.now(),
-            rti: 'refresh-' + Date.now()
-        };
-
-        return {
-            access_token: createFakeJWT(accessTokenPayload),
-            refresh_token: createFakeJWT(refreshTokenPayload)
-        };
-    } catch (e) {
-        logger.error(ERROR.TOKEN_GENERATION_FAILED + 'generateAuthTokens: ' + e.message);
-        logger.error(e.stack);
-        return {
-            access_token: '',
-            refresh_token: ''
-        };
-    }
-}
-
-/**
  * Generates next available user ID (user_001, user_002, ...)
  * Scans existing files in USER_CONFIG_DIR to find next free number
  * @returns {string} Generated user ID
@@ -211,8 +132,8 @@ function generateNextUserId() {
  */
 function checkUserInRoomDb(accountId) {
     try {
-        const instance = UserDbManager.getInstance(context);
-        const result = instance.getAccountByAccountId(accountId);
+        const userDbManager = UserDbManager.getInstance(context);
+        const result = userDbManager.getAccountByAccountId(accountId);
         const exists = result !== null && result !== undefined;
         logger.debug(exists ? DEBUG.ROOM_DB_USER_FOUND + accountId : DEBUG.ROOM_DB_USER_NOT_FOUND + accountId);
         return exists;
@@ -230,10 +151,10 @@ function checkUserInRoomDb(accountId) {
  */
 function deleteUserFromRoomDb(accountId) {
     try {
-        const instance = UserDbManager.getInstance(context);
+        const userDbManager = UserDbManager.getInstance(context);
 
         // Use delUserByAid method which exists in original code
-        instance.delUserByAid(accountId);
+        userDbManager.delUserByAid(accountId);
         logger.debug(DEBUG.USER_DELETED_FROM_DB + accountId);
         return true;
     } catch (e) {
@@ -308,8 +229,8 @@ function createLoginToken(userData) {
  */
 function getCurrentAccountId() {
     try {
-        const instance = UserDbManager.getInstance(context);
-        const currentAccount = instance.getCurrentAccount();
+        const userDbManager = UserDbManager.getInstance(context);
+        const currentAccount = userDbManager.getCurrentAccount();
         if (currentAccount) {
             const accountId = currentAccount.getAccountId();
             logger.debug(DEBUG.CURRENT_ACCOUNT + accountId);
@@ -332,9 +253,9 @@ function getCurrentAccountId() {
  * @param {string} userId - User ID for logging
  * @returns {boolean} True if successful
  */
-function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
+function createOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
     try {
-        const instance = UserDbManager.getInstance(context);
+        const userDbManager = UserDbManager.getInstance(context);
 
         // Extract fields from accountInfo
         const accountId = accountInfo.getAccountId();
@@ -349,7 +270,7 @@ function callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
         const refreshToken = loginToken.getRefreshToken() || '';
 
         // Create user in Room DB
-        instance.createUser(
+        userDbManager.createUser(
             String(uid),          // userid
             -1,                   // faceid (no face data)
             0,                    // soundid (no voice data)
@@ -509,8 +430,8 @@ function createUser(requestedUserId, filePath, token) {
             let isCarOwner = userData.is_owner || false;
 
             try {
-                const instance = UserDbManager.getInstance(context);
-                const currentAccount = instance.getCurrentAccount();
+                const userDbManager = UserDbManager.getInstance(context);
+                const currentAccount = userDbManager.getCurrentAccount();
                 if (currentAccount) {
                     // If there's already an owner, new users are not owners
                     const currentAccountId = currentAccount.getAccountId();
@@ -559,7 +480,7 @@ function createUser(requestedUserId, filePath, token) {
             const loginToken = createLoginToken(userData);
 
             if (accountInfo && loginToken) {
-                callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId);
+                createOrUpdateLocalAccountLock(accountInfo, loginToken, userId);
             }
         }
 
@@ -687,7 +608,7 @@ function restoreUsers() {
                     const loginToken = createLoginToken(userData);
 
                     if (accountInfo && loginToken) {
-                        callCreateOrUpdateLocalAccountLock(accountInfo, loginToken, userId);
+                        createOrUpdateLocalAccountLock(accountInfo, loginToken, userId);
                     }
                 }
 
@@ -869,6 +790,391 @@ function createTencentQRCodeResp(dummyQrText, dummyCookie, interval) {
 }
 
 /**
+ * Gets AuthLoginFileMessage from /private/configs/token/loginToken
+ * @returns {Object|null} AuthLoginFileMessage or null if not found
+ */
+function getAuthLoginFileMessage() {
+    try {
+        const LoginTokenSaveUtil = Java.use('com.qinggan.tsp.util.LoginTokenSaveUtil');
+        return LoginTokenSaveUtil.getAuthLoginFileMessage();
+    } catch (e) {
+        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'getAuthLoginFileMessage failed: ' + e.message);
+        return null;
+    }
+}
+
+/**
+ * Saves auth login data to /private/configs/token/loginToken
+ * Format: accessToken%refreshToken%currentTime%isGuest
+ * @param {Object} authLoginResponseItem - AuthLoginResponseItem with token data
+ * @param {boolean} isGuest - Is guest user
+ */
+function saveAuthLoginData(authLoginResponseItem, isGuest) {
+    try {
+        const LoginTokenSaveUtil = Java.use('com.qinggan.tsp.util.LoginTokenSaveUtil');
+        const AccountInfoBean = Java.use('com.qinggan.account.AccountInfoBean');
+
+        const sb = Java.use('java.lang.StringBuilder').$new();
+        sb.append(authLoginResponseItem.getData().getAccesstoken());
+        sb.append(AccountInfoBean.SPLITTAG.value);
+        sb.append(authLoginResponseItem.getData().getRefreshtoken());
+        sb.append(AccountInfoBean.SPLITTAG.value);
+        sb.append(System.currentTimeMillis());
+        sb.append(AccountInfoBean.SPLITTAG.value);
+        sb.append(isGuest ? '0' : '1');
+
+        LoginTokenSaveUtil.saveLoginToken(sb.toString());
+        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'saveAuthLoginData saved: accessToken=' +
+            authLoginResponseItem.getData().getAccesstoken().substring(0, 20) + '...');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'saveAuthLoginData failed: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Updates Room DB with new auth data
+ * @param {Object} context - Android context
+ * @param {Object} authLoginResponseItem - New AuthLoginResponseItem with updated tokens
+ */
+function updateAuthDataInDB(context, authLoginResponseItem) {
+    try {
+        // Check if user is logged in
+        const AccountUserManager = Java.use('com.qinggan.account.AccountUserManager');
+        const isLogin = AccountUserManager.isLogined();
+
+        if (isLogin) {
+            // Save login data to /private/configs/token/loginToken
+            saveAuthLoginData(authLoginResponseItem, false);
+
+            // Update global token in TspManager
+            try {
+                TspManager.getInstance(context).setGlobalToken(authLoginResponseItem);
+                logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'global token updated');
+            } catch (e) {
+                logger.warn(DEBUG.REFRESH_TOKEN_UTILS + 'setGlobalToken failed: ' + e.message);
+            }
+
+            // Update current account in Room DB
+            const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
+            const currentAccount = UserDbManager.getInstance(context).getCurrentAccount();
+
+            if (currentAccount) {
+                // Update account info with new tokens
+                currentAccount.setAccessToken(authLoginResponseItem.getData().getAccesstoken());
+                currentAccount.setRefreshToken(authLoginResponseItem.getData().getRefreshtoken());
+
+                UserDbManager.getInstance(context).modifyUserInfo(currentAccount);
+                logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'Room DB account updated');
+            }
+        } else {
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'updateAuthDataInDB: not logged in, skipping DB update');
+        }
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'updateAuthDataInDB failed: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Checks if access token is expired
+ * @param {String} accessToken - JWT access token
+ * @returns {boolean} True if token is expired or invalid
+ */
+function isAccessTokenExpired(accessToken) {
+    try {
+        const TokenParser = Java.use('com.qinggan.app.common.utils.TokenParser');
+        const userInfo = TokenParser.getTokenUserInfo(accessToken);
+
+        if (!userInfo) {
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'isAccessTokenExpired: invalid token format');
+            return true;
+        }
+
+        // Get expired time from JWT payload (exp field is in seconds)
+        const expTime = userInfo.getExp() * 1000; // Convert to milliseconds
+        const currentTime = Java.use('java.lang.System').currentTimeMillis();
+
+        // Token is expired if it will expire within 5 minutes (300000 ms)
+        const buffer = 300000;
+        const isExpired = (expTime - currentTime) < buffer;
+
+        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'isAccessTokenExpired: exp=' + expTime +
+            ', now=' + currentTime + ', expired=' + isExpired);
+
+        return isExpired;
+    } catch (e) {
+        logger.warn(DEBUG.REFRESH_TOKEN_UTILS + 'isAccessTokenExpired check failed: ' + e.message);
+        return true; // Assume expired on error
+    }
+}
+
+/**
+ * Generates a fresh AuthLoginResponseItem with new JWT tokens
+ * @param {Object} userData - User data with uid and aid
+ * @returns {Object|null} New AuthLoginResponseItem or null on failure
+ */
+function generateFreshAuthLoginResponseItem(userData) {
+    try {
+        const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
+        const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
+        const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
+
+        // Extract uid and aid from user data
+        const uid = userData.qr_uid || 1001;
+        const aid = userData.account_id || ('local_' + (userData.user_id || 'unknown'));
+
+        // Generate new JWT tokens with proper TokenUserInfo payload
+        const farFuture = 9999999999; // ~2286 year
+
+        // Access token - shorter expiration for demo
+        const accessTokenPayload = {
+            exp: farFuture,
+            uid: uid,
+            aid: aid,
+            lid: 'pateo',
+            lty: 1,
+            did: '0000000000000000',
+            dty: 0,
+            jti: 'jwt-' + Date.now(),
+            rti: 'refresh-' + Date.now()
+        };
+
+        // Refresh token - eternal
+        const refreshTokenPayload = {
+            exp: farFuture,
+            uid: uid,
+            aid: aid,
+            lid: 'pateo',
+            lty: 1,
+            did: '0000000000000000',
+            dty: 0,
+            jti: 'refresh-jwt-' + Date.now(),
+            rti: 'refresh-' + Date.now()
+        };
+
+        // Create fake JWT tokens
+        const Base64 = Java.use('android.util.Base64');
+        const StringClass = Java.use('java.lang.String');
+
+        // Helper function to create JWT from payload
+        function createJWT(payload) {
+            const Header = { alg: 'HS256', typ: 'JWT' };
+
+            const headerBytes = StringClass.$new(JSON.stringify(Header)).getBytes('UTF-8');
+            const headerB64Bytes = Base64.encode(headerBytes, 2); // NO_WRAP
+            const headerB64 = StringClass.$new(headerB64Bytes);
+
+            const payloadBytes = StringClass.$new(JSON.stringify(payload)).getBytes('UTF-8');
+            const payloadB64Bytes = Base64.encode(payloadBytes, 2);
+            const payloadB64 = StringClass.$new(payloadB64Bytes);
+
+            return headerB64.toString() + '.' + payloadB64.toString() + '.fake_signature';
+        }
+
+        const newAccessToken = createJWT(accessTokenPayload);
+        const newRefreshToken = createJWT(refreshTokenPayload);
+
+        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'generated fresh tokens for uid=' + uid);
+
+        // Create UserInfo
+        const userInfo = UserInfo.$new();
+        userInfo.setUid(uid);
+        userInfo.setMobilePhone(userData.qr_mobile || '+79000000000');
+        userInfo.setNickName(userData.qr_nick || 'User');
+        userInfo.setUserName(userData.qr_nick || 'User');
+        userInfo.setAvatar('https://img.dsmp.voyah.com.cn/img/wechat-miniprogram/defaultUserLogo.png');
+
+        // Create Data
+        const data = Data.$new();
+        data.setAccesstoken(newAccessToken);
+        data.setRefreshtoken(newRefreshToken);
+        data.setUserInfo(userInfo);
+
+        // Create AuthLoginResponseItem
+        const authItem = AuthLoginResponseItem.$new();
+        authItem.errorCode.value = 0;
+        authItem.errorMsg.value = 'success';
+        authItem.httpCode.value = 200;
+        authItem.setData(data);
+
+        return authItem;
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'generateFreshAuthLoginResponseItem failed: ' + e.message);
+        logger.error(e.stack);
+        return null;
+    }
+}
+
+/**
+ * Hooks RefreshTokenUtils methods to properly handle token refresh in offline mode:
+ * - setTspConnect(true): forces TSP connection true (bypasses server check)
+ * - autoLogin(): checks if tokens expired, generates fresh tokens if needed
+ * - refreshToken(): checks if tokens expired, generates fresh tokens if needed
+ */
+function hookSetTspConnect() {
+    try {
+        // Hook setTspConnect(boolean) - always force connection true
+        RefreshTokenUtils.setTspConnect.implementation = function (isConnected) {
+            this.isTspConnect.value = true;
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'setTspConnect forced to true');
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'RefreshTokenUtils hooks');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Hooks RefreshTokenUtils methods to properly handle token refresh in offline mode:
+ * - setTspConnect(true): forces TSP connection true (bypasses server check)
+ * - autoLogin(): checks if tokens expired, generates fresh tokens if needed
+ * - refreshToken(): checks if tokens expired, generates fresh tokens if needed
+ */
+function hookAutoLogin() {
+    try {
+        // Hook autoLogin() - checks token expiration and generates fresh tokens if needed
+        RefreshTokenUtils.autoLogin.overload().implementation = function () {
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin called');
+
+            try {
+                // Get current auth login data from /private/configs/token/loginToken
+                const authLoginFileMessage = getAuthLoginFileMessage();
+
+                if (!authLoginFileMessage || !authLoginFileMessage.getAuthLoginResponseItem()) {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin: no saved token data, skipping');
+                    return;
+                }
+
+                const authLoginResponseItem = authLoginFileMessage.getAuthLoginResponseItem();
+                const accessToken = authLoginResponseItem.getData().getAccesstoken();
+
+                // Check if token is expired
+                if (isAccessTokenExpired(accessToken)) {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin: access token expired, generating fresh tokens');
+
+                    // Extract user data from current account in Room DB
+                    const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
+                    const currentAccount = UserDbManager.getInstance(context).getCurrentAccount();
+
+                    if (!currentAccount) {
+                        logger.warn(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin: no current account found, cannot generate fresh tokens');
+                        return;
+                    }
+
+                    // Generate new user data object
+                    const userData = {
+                        qr_uid: currentAccount.getUserid(),
+                        qr_mobile: currentAccount.getNumber(),
+                        qr_nick: currentAccount.getName(),
+                        account_id: currentAccount.getAccountId()
+                    };
+
+                    // Generate fresh AuthLoginResponseItem with new tokens
+                    const freshAuthItem = generateFreshAuthLoginResponseItem(userData);
+
+                    if (!freshAuthItem) {
+                        logger.error(ERROR.HOOK_FAILED + 'autoLogin: failed to generate fresh auth item');
+                        return;
+                    }
+
+                    // Update DB and save tokens
+                    updateAuthDataInDB(context, freshAuthItem);
+
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin: tokens refreshed successfully');
+                } else {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'autoLogin: access token still valid, skipping refresh');
+                }
+
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'autoLogin failed: ' + e.message);
+                logger.error(e.stack);
+            }
+        };
+        logger.debug(DEBUG.HOOK_INSTALLED + 'RefreshTokenUtils hooks');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Hooks RefreshTokenUtils methods to properly handle token refresh in offline mode:
+ * - setTspConnect(true): forces TSP connection true (bypasses server check)
+ * - autoLogin(): checks if tokens expired, generates fresh tokens if needed
+ * - refreshToken(): checks if tokens expired, generates fresh tokens if needed
+ */
+function hookRefreshToken() {
+    try {
+        // Hook refreshToken() - checks token expiration and generates fresh tokens if needed
+        RefreshTokenUtils.refreshToken.overload().implementation = function () {
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken called');
+
+            try {
+                // Get current auth login data from /private/configs/token/loginToken
+                const authLoginFileMessage = getAuthLoginFileMessage();
+
+                if (!authLoginFileMessage || !authLoginFileMessage.getAuthLoginResponseItem()) {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: no saved token data, skipping');
+                    return;
+                }
+
+                const authLoginResponseItem = authLoginFileMessage.getAuthLoginResponseItem();
+                const accessToken = authLoginResponseItem.getData().getAccesstoken();
+
+                // Check if token is expired
+                if (isAccessTokenExpired(accessToken)) {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: access token expired, generating fresh tokens');
+
+                    // Extract user data from current account in Room DB
+                    const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
+                    const currentAccount = UserDbManager.getInstance(context).getCurrentAccount();
+
+                    if (!currentAccount) {
+                        logger.warn(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: no current account found, cannot generate fresh tokens');
+                        return;
+                    }
+
+                    // Generate new user data object
+                    const userData = {
+                        qr_uid: currentAccount.getUserid(),
+                        qr_mobile: currentAccount.getNumber(),
+                        qr_nick: currentAccount.getName(),
+                        account_id: currentAccount.getAccountId()
+                    };
+
+                    // Generate fresh AuthLoginResponseItem with new tokens
+                    const freshAuthItem = generateFreshAuthLoginResponseItem(userData);
+
+                    if (!freshAuthItem) {
+                        logger.error(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: failed to generate fresh auth item');
+                        return;
+                    }
+
+                    // Update DB and save tokens
+                    updateAuthDataInDB(context, freshAuthItem);
+
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: tokens refreshed successfully');
+                } else {
+                    logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: access token still valid, skipping refresh');
+                }
+
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'refreshToken failed: ' + e.message);
+                logger.error(e.stack);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'RefreshTokenUtils hooks');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
  * Hook for LoginServiceInterfaceImpl.requestCheckPassword()
  * Always returns success for password '0000' (default offline password)
  */
@@ -986,6 +1292,7 @@ function init() {
     AccountInfoBean = Java.use('com.qinggan.app.login.AccountInfoBean');
     RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
     AfterLoginUtil = Java.use('com.qinggan.app.remote.utils.biz.AfterLoginUtil');
+    RefreshTokenUtils = Java.use('com.qinggan.app.remote.utils.biz.RefreshTokenUtils');
     LoginService = Java.use('com.qinggan.app.login.LoginService');
     TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
     TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
@@ -1004,8 +1311,12 @@ function main() {
 
     // Initialize default user first
     initializeDefaultUser();
-    // Hook password check (use default password '0000' for offline mode)
+    // Hook RefreshTokenUtils to force offline mode (bypass server checks)
+    hookSetTspConnect();
+    //hookAutoLogin();
+    //hookRefreshToken();
     hookRequestCheckPassword();
+    // Password check now handled by TspManager.tencentPasswordLoginEncrypt in tsp-service-mod.js
     // Hook TencentLoginAfterUtil for intercepting QR login flow and injecting custom user data
     hookTencentQRLoginSuccess();
     // Register Broadcast Receiver for user management commands

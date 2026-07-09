@@ -1,25 +1,75 @@
 import { Logger } from '../lib/logger.js';
 import { DEBUG, INFO, ERROR } from './tsp-service-mod-log.js';
 import {
+    USER_CONFIG_DIR,
+    USER_CONFIG_EXTENSION,
     saveUserConfig,
     loadUserConfig,
-    getCurrentAccountId,
     initDefaultUser,
-    USER_CONFIG_DIR,
+    createFakeJWT,
+    generateAuthTokens,
 } from '../lib/utils.js';
 
 const logger = new Logger('tsp-service-mod');
-let defaultUserData = null;
-let RefreshTokenUtils = null;
 let ActivityThread = null;
 let TspManager = null;
 let Response = null;
 let RestResponse = null;
+let RestError = null;
+let defaultUserData = null;
+let context = null;
+let TencentLoginResult = null;
+let TencentDataBean = null;
+let TencenUserInfoBean = null;
 
-function forceIsTspConnectTrue() {
-    const BooleanClass = Java.use('java.lang.Boolean');
-    RefreshTokenUtils.isTspConnect.value = BooleanClass.$new(true);
-    logger.debug(DEBUG.FORCE_TRUE + 'isTspConnect forced to true');
+const ACCOUNT_INFO_PATH = '/private/configs/token/accountInfo';
+
+/**
+ * Gets the account ID of the currently active user by reading /private/configs/token/accountInfo file directly
+ * This approach works regardless of which process the script is injected into (Login or TSPService)
+ * @returns {string|null} Account ID of current user or null if not found
+ */
+function getCurrentAccountId() {
+    try {
+        const BufferedReader = Java.use('java.io.BufferedReader');
+        const FileReader = Java.use('java.io.FileReader');
+
+        const fileReader = FileReader.$new(ACCOUNT_INFO_PATH);
+        const bufferedReader = BufferedReader.$new(fileReader);
+
+        let line;
+        let accountId = null;
+
+        while ((line = bufferedReader.readLine()) !== null) {
+            if (line.length === 0) {
+                continue;
+            }
+
+            // Parse format: name%number%isOwner%accountId%userid
+            const parts = line.split('%');
+
+            // Account ID is at index length-2 (before userid)
+            if (parts.length >= 3) {
+                accountId = parts[parts.length - 2];
+                break;
+            }
+        }
+
+        bufferedReader.close();
+
+        if (accountId && accountId.length > 0) {
+            logger.debug(DEBUG.ACCOUNT_ID_FROM_FILE + accountId);
+            return 'local_' + accountId;
+        }
+
+        logger.debug(DEBUG.ACCOUNT_ID_NOT_FOUND);
+        return null;
+
+    } catch (e) {
+        logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getCurrentAccountId: ' + e.message);
+        logger.error(e.stack);
+        return null;
+    }
 }
 
 /**
@@ -47,6 +97,17 @@ function initializeDefaultUser() {
     }
 
     logger.info(INFO.STARTED);
+}
+
+/**
+ * Creates BaseBean success response object
+ */
+function createBaseBeanSuccess() {
+    const BaseBean = Java.use('com.qinggan.tsp.models.BaseBean');
+    const bean = BaseBean.$new();
+    bean.setStatusCode('0');
+    bean.setStatusMessage('ok');
+    return bean;
 }
 
 /**
@@ -96,53 +157,179 @@ function createTencentLoginResult(userData) {
     }
 }
 
-// === TspManager hooks ===
+/**
+ * Creates new user data from template with unique ID
+ * Used when password login creates a new user not in config files
+ * @param {string} phoneNumber - Phone number for the new user
+ * @param {Object} defaultUserData - Template user data (from default-user.json)
+ * @param {Object} [customLogger] - Optional custom logger instance
+ * @returns {Object} New user data object
+ */
+function createNewUserFromTemplate(phoneNumber, defaultUserData, customLogger = null) {
+    try {
+        // Generate unique UID (increment from existing users)
+        const javaFile = Java.use('java.io.File');
+        const dir = javaFile.$new(USER_CONFIG_DIR);
+        let maxUid = 1001; // Start from default UID
+
+        if (dir.exists()) {
+            const files = dir.listFiles();
+            for (let i = 0; i < files.length; i++) {
+                const fileName = files[i].getName();
+                const match = fileName.match(/^user_(\d+)\.json$/);
+                if (match) {
+                    const userId = parseInt(match[1], 10);
+                    // Find max UID from existing users
+                    const userData = loadUserConfig('' + userId, log);
+                    if (userData && userData.qr_uid) {
+                        maxUid = Math.max(maxUid, userData.qr_uid);
+                    }
+                }
+            }
+        }
+
+        // Create new user data from template
+        const newUser = {
+            user_id: String(maxUid - 1000 + 1), // Convert UID to user ID (1001 -> 1)
+            face_id: -1,
+            sound_id: 0,
+            account_id: 'local_user_' + maxUid,
+            access_token: '',
+            refresh_token: '',
+            qr_token: '',
+            qr_refresh_token: '',
+            qr_cookie: 'local_password_login_cookie_' + Date.now(),
+            qr_uid: maxUid,
+            qr_mobile: phoneNumber,
+            qr_nick: 'User ' + (maxUid - 1000),
+            is_car_owner: false,
+            name: 'Password User',
+            number: phoneNumber,
+            icon_path: defaultUserData?.icon_path || '/private/avatar/default.png',
+            is_owner: false,
+            avatar_base64: '',
+            settings: {
+                driving_mode: 1,
+                seat_position: JSON.parse(JSON.stringify(defaultUserData?.settings?.seat_position || {})),
+                device_settings: {}
+            },
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+        };
+
+        logger.info(INFO.USER_CONFIG_SAVED + 'Created new user from template, uid=' + maxUid);
+        return newUser;
+    } catch (e) {
+        logger.error(ERROR.USER_LIST_FAILED + `createNewUserFromTemplate(${phoneNumber}): ${e.message}`);
+        logger.error('Stack trace: ' + e.stack);
+        // Fallback: return minimal user data
+        return {
+            qr_uid: 1001,
+            qr_mobile: phoneNumber,
+            qr_nick: 'Password User',
+            account_id: 'local_password_user',
+            qr_token: '',
+            qr_refresh_token: '',
+            qr_cookie: ''
+        };
+    }
+}
 
 /**
- * Creates BaseBean success response object
+ * Finds user data by phone number in JSON config files
+ * Searches all user files for matching phone number
+ * @param {string} phoneNumber - Phone number to search for (e.g., "+79000000000")
+ * @param {Object} [customLogger] - Optional custom logger instance
+ * @returns {Object|null} User data object if found, null otherwise
  */
-function createBaseBeanSuccess() {
-    const BaseBean = Java.use('com.qinggan.tsp.models.BaseBean');
-    const bean = BaseBean.$new();
-    bean.setStatusCode('0');
-    bean.setStatusMessage('ok');
-    return bean;
-}
-
-function hookSetTspConnect() {
+function findUserByPhone(phoneNumber, customLogger = null) {
     try {
-        RefreshTokenUtils.setTspConnect.implementation = function (isConnected) {
-            const BooleanClass = Java.use('java.lang.Boolean');
-            this.isTspConnect.value = BooleanClass.$new(true);
-            logger.debug(DEBUG.HOOK + 'setTspConnect forced to true');
-        };
+        const javaFile = Java.use('java.io.File');
+        const dir = javaFile.$new(USER_CONFIG_DIR);
 
-        logger.debug(DEBUG.HOOK + 'SetTspConnect hooks installed');
+        if (!dir.exists()) {
+            logger.debug(`Config directory not found: ${USER_CONFIG_DIR}`);
+            return null;
+        }
+
+        const files = dir.listFiles();
+
+        for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            const fileName = file.getName();
+
+            // Skip non-JSON files and default-user.json
+            if (!fileName.endsWith(USER_CONFIG_EXTENSION) ||
+                fileName === 'default-user.json' ||
+                file.isDirectory()) {
+                continue;
+            }
+
+            // Extract user ID from filename (user_1.json -> 1)
+            const userId = fileName.slice(0, -USER_CONFIG_EXTENSION.length);
+
+            const userData = loadUserConfig(userId, log);
+            if (!userData) {
+                continue;
+            }
+
+            // Check for phone number match
+            const filePhone = userData.qr_mobile || userData.number || '';
+
+            if (filePhone === phoneNumber) {
+                logger.debug(`Found user by phone: ${phoneNumber}, userId=${userId}`);
+                return userData;
+            }
+        }
+
+        logger.debug(`User not found for phone: ${phoneNumber}`);
+        return null;
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'SetTspConnect: ' + e.message);
+        logger.error(ERROR.USER_LIST_FAILED + `findUserByPhone(${phoneNumber}): ${e.message}`);
+        logger.error('Stack trace: ' + e.stack);
+        return null;
     }
 }
 
-function hookAutoLogin() {
+/**
+ * Lists all saved user configurations
+ * @param {Object} [customLogger] - Optional custom logger instance
+ * @returns {string[]} Array of user IDs
+ */
+function listUsers(customLogger = null) {
     try {
-        RefreshTokenUtils.autoLogin.overload('boolean', 'com.qinggan.tsp.models.auth.AuthLoginResponseItem')
-            .implementation = function (isRefresh, item) {
-                logger.debug(DEBUG.HOOK + 'autoLogin skipped (offline mode)');
-            };
-        logger.debug(DEBUG.HOOK + 'AutoLogi hooks installed');
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'AutoLogi: ' + e.message);
-    }
-}
+        const javaFile = Java.use('java.io.File');
+        const dir = javaFile.$new(USER_CONFIG_DIR);
 
-function hookRefreshToken() {
-    try {
-        RefreshTokenUtils.refreshToken.implementation = function () {
-            logger.debug(DEBUG.HOOK + 'refreshToken skipped (offline mode)');
-        };
-        logger.debug(DEBUG.HOOK + 'RefreshToken hooks installed');
+        if (!dir.exists()) {
+            logger.debug(`Config directory not found: ${USER_CONFIG_DIR}`);
+            return [];
+        }
+
+        const files = dir.listFiles();
+        const userList = [];
+
+        for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            const fileName = file.getName();
+
+            // Check if file ends with .json and is not default-user.json
+            if (fileName.endsWith(USER_CONFIG_EXTENSION) &&
+                fileName !== 'default-user.json' &&
+                !file.isDirectory()) {
+
+                // Remove extension to get user ID
+                const userId = fileName.slice(0, -USER_CONFIG_EXTENSION.length);
+                userList.push(userId);
+            }
+        }
+
+        logger.debug(`Found ${userList.length} users`);
+        return userList;
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'RefreshToken: ' + e.message);
+        logger.error(ERROR.USER_LIST_FAILED + e.message);
+        logger.error('Stack trace: ' + e.stack);
+        return [];
     }
 }
 
@@ -188,6 +375,7 @@ function hookGetQRRandomCode() {
         logger.debug(DEBUG.HOOK + 'TspManager.getQRRandomCode installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'getQRRandomCode: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -241,6 +429,7 @@ function hookGetTencentLoginQrCode() {
         logger.debug(DEBUG.HOOK + 'TspManager.getTencentLoginQrCode installed');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'getTencentLoginQrCode: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
     }
 }
 
@@ -354,7 +543,8 @@ function hookFindBindUserList() {
 }
 
 /**
- * Hook for TspManager.tencentPasswordLoginEncrypt - returns fake result
+ * Hook for TspManager.tencentPasswordLoginEncrypt - returns user data from JSON files
+ * If user not found by phone, creates new user from template with unique UID
  */
 function hookTencentPasswordLoginEncrypt() {
     try {
@@ -366,25 +556,68 @@ function hookTencentPasswordLoginEncrypt() {
         ).implementation = function (vin, phone, password, callback) {
             logger.debug(DEBUG.HOOK + 'TspManager.tencentPasswordLoginEncrypt');
             try {
-                const TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
-                const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
-                const UserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
+                // User data object
+                let userData = null;
+
+                // Search for user by phone number in JSON files
+                logger.debug(DEBUG.HOOK + 'Searching for user by phone: ' + phone);
+
+                userData = findUserByPhone(phone, logger);
+
+                if (!userData && defaultUserData) {
+                    // Create new user from template if not found
+                    logger.debug(DEBUG.HOOK + 'Creating new user from template for phone: ' + phone);
+
+                    userData = createNewUserFromTemplate(phone, defaultUserData, logger);
+
+                    // Save new user to config file
+                    const userId = userData.user_id;
+                    saveUserConfig(userId, userData, logger);
+                    logger.info(INFO.SETTINGS_SAVED + 'Created new user from password login: user_' + userId);
+                }
+
+                if (!userData) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'No user data found for phone: ' + phone);
+
+                    // Fallback to default user
+                    userData = defaultUserData || {
+                        qr_uid: 1001,
+                        qr_mobile: phone,
+                        qr_nick: 'User',
+                        account_id: 'local_001',
+                        qr_token: '',
+                        qr_refresh_token: '',
+                        qr_cookie: ''
+                    };
+                }
 
                 const result = TencentLoginResult.$new();
                 result.setStatusCode('0');
                 result.setStatusMessage('success');
 
-                const data = DataBean.$new();
-                data.setAccesstoken('fake_access_token_' + Date.now());
-                data.setRefreshtoken('fake_refresh_token_' + Date.now());
-                data.setCookie('');
+                const data = TencentDataBean.$new();
 
-                const userInfo = UserInfoBean.$new();
-                userInfo.setUid(1001);
-                userInfo.setMobilePhone(phone);
-                userInfo.setAid('local_001');
-                userInfo.setNickName('User');
-                userInfo.setUserName('User');
+                // Use existing tokens from user data, or generate new ones
+                data.setAccesstoken(userData.qr_token || 'password_login_token_' + Date.now());
+                data.setRefreshtoken(userData.qr_refresh_token || 'password_login_refresh_' + Date.now());
+                data.setCookie(userData.qr_cookie || 'local_password_login_cookie_' + Date.now());
+
+                const userInfo = TencenUserInfoBean.$new();
+                userInfo.setUid(parseInt(userData.qr_uid, 10) || 1001);
+                userInfo.setMobilePhone(userData.qr_mobile || phone);
+                userInfo.setAid(userData.account_id || 'local_password_user_' + userData.qr_uid);
+                userInfo.setNickName(userData.qr_nick || 'Password User');
+                userInfo.setUserName(userData.qr_nick || 'Password User');
+
+                // Set optional fields to null if not present in user data
+                if (userData.avatar) {
+                    userInfo.setAvatar(userData.avatar);
+                } else {
+                    userInfo.setAvatar(null);
+                }
+
+                userInfo.setIsQC(null);
+                userInfo.setUserSeq(null);
 
                 data.setUserInfo(userInfo);
                 result.setData(data);
@@ -396,6 +629,9 @@ function hookTencentPasswordLoginEncrypt() {
                 const restResp = RestResponse.$new(mockResponse);
 
                 callback.success(result, restResp);
+
+                logger.debug(DEBUG.HOOK + 'tencentPasswordLoginEncrypt returned: uid=' +
+                    (userData.qr_uid || 1001) + ', aid=' + userInfo.getAid());
 
             } catch (e) {
                 logger.error(ERROR.SETTINGS_LOAD_FAILED + 'tencentPasswordLoginEncrypt: ' + e.message);
@@ -581,10 +817,10 @@ function hookAddUserSettingPreference() {
                     userData.settings = {};
                 }
 
-                if (!userData.settings[type]) {
-                    userData.settings[type] = {};
-                }
-                userData.settings[type][deviceType] = content;
+                // Content already contains JSON string from VehicleSettingBean
+                // Save it directly to settings[type] for vehicleSettings type
+                userData.settings[type] = JSON.parse(content);
+                logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + JSON.stringify(userData.settings[type]) + ' for user=' + userId);
 
                 saveUserConfig(userId, userData);
                 logger.info(INFO.SETTINGS_SAVED + deviceType + ':' + type + ' for user=' + userId);
@@ -650,14 +886,6 @@ function hookGetUserSettingPreference() {
                 }
 
                 const settings = userData.settings || {};
-                let resultValue = null;
-
-                if (settings[type]) {
-                    resultValue = settings[type];
-                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + JSON.stringify(resultValue) + ' for user=' + userId);
-                } else {
-                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (not found, returning empty) for user=' + userId);
-                }
 
                 // Build UserSettingResp
                 const UserSettingResp = Java.use('com.qinggan.tsp.models.setting.UserSettingResp');
@@ -668,8 +896,15 @@ function hookGetUserSettingPreference() {
                 const data = Data.$new();
                 const userSetting = UserSetting.$new();
 
-                if (resultValue) {
-                    userSetting.setContent(typeof resultValue === 'string' ? resultValue : JSON.stringify(resultValue));
+                // Return full vehicleSettings JSON
+                if (settings[type]) {
+                    const contentString = typeof settings[type] === 'string' ? settings[type] : JSON.stringify(settings[type]);
+                    userSetting.setContent(contentString);
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + contentString.substring(0, 100) + '...' + ' for user=' + userId);
+                } else {
+                    // Return empty object if no settings found
+                    userSetting.setContent('{}');
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (empty, returning {}) for user=' + userId);
                 }
 
                 data.setBaseUserSettingVoList(Java.use('java.util.ArrayList').$new());
@@ -734,15 +969,7 @@ function hookGetNewUserSettingPreference() {
                 }
 
                 const settings = userData.settings || {};
-                let resultValue = null;
-
-                if (settings[type]) {
-                    resultValue = settings[type];
-                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + JSON.stringify(resultValue) + ' for user=' + userId);
-                } else {
-                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (not found, returning empty) for user=' + userId);
-                }
-
+                
                 // Build TspNewDataCenterBean
                 const TspNewDataCenterBean = Java.use('com.qinggan.tsp.models.setting.TspNewDataCenterBean');
                 const ContentBean = Java.use('com.qinggan.tsp.models.setting.TspNewDataCenterBean$ContentBean');
@@ -754,8 +981,15 @@ function hookGetNewUserSettingPreference() {
                 contentBean.setType(type);
                 contentBean.setDeviceType(deviceType);
 
-                if (resultValue) {
-                    contentBean.setContent(typeof resultValue === 'string' ? resultValue : JSON.stringify(resultValue));
+                // Return full vehicleSettings JSON
+                if (settings[type]) {
+                    const contentString = typeof settings[type] === 'string' ? settings[type] : JSON.stringify(settings[type]);
+                    contentBean.setContent(contentString);
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + contentString.substring(0, 100) + '...' + ' for user=' + userId);
+                } else {
+                    // Return empty object if no settings found
+                    contentBean.setContent('{}');
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (empty, returning {}) for user=' + userId);
                 }
                 contentBean.setSid(0);
 
@@ -938,17 +1172,152 @@ function hookGetScanQrCodeResult() {
     }
 }
 
+/**
+ * Hook for TspManager.asyncRefreshTokenStartUp - bypasses server call
+ * Returns fake AuthLoginResponseItem with new JWT tokens instead of HTTP request
+ */
+function hookAsyncRefreshTokenStartUp() {
+    try {
+        // Перегрузка с RestCallback
+        TspManager.asyncRefreshTokenStartUp.overload(
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (refreshToken, callback) {
+            logger.debug(DEBUG.HOOK + 'TspManager.asyncRefreshTokenStartUp (bypassing server)');
+
+            try {
+                // Получаем текущего пользователя из Room DB
+                const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
+                const currentAccount = UserDbManager.getInstance(context).getCurrentAccount();
+
+                if (!currentAccount) {
+                    logger.warn(DEBUG.HOOK + 'No current account found, skipping refresh');
+                    return this.asyncRefreshTokenStartUp(refreshToken, callback);
+                }
+
+                // Создаём фейковый AuthLoginResponseItem с новыми токенами
+                const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
+                const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
+                const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
+
+                // Генерируем новые токены
+                const uid = currentAccount.getUserid();
+                const aid = currentAccount.getAccountId();
+                const tokens = generateAuthTokens(uid, aid);
+
+                // Создаём UserInfo
+                const userInfo = UserInfo.$new();
+                userInfo.setUid(uid);
+                userInfo.setMobilePhone(currentAccount.getNumber());
+                userInfo.setNickName(currentAccount.getName());
+                userInfo.setUserName(currentAccount.getName());
+
+                // Создаём Data
+                const data = Data.$new();
+                data.setAccesstoken(tokens.access_token);
+                data.setRefreshtoken(tokens.refresh_token);
+                data.setUserInfo(userInfo);
+
+                // Создаём AuthLoginResponseItem
+                const responseItem = AuthLoginResponseItem.$new();
+                responseItem.errorCode.value = 0;
+                responseItem.errorMsg.value = 'success';
+                responseItem.httpCode.value = 200;
+                responseItem.setData(data);
+
+                // Создаём RestResponse с заголовками
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(responseItem, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                // Вызываем оригинальный callback - parseToken продолжит работать!
+                callback.success(responseItem, restResp);
+                logger.debug(DEBUG.HOOK + 'asyncRefreshTokenStartUp: fake response sent');
+
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'asyncRefreshTokenStartUp: ' + e.message);
+                logger.error(e.stack);
+                // Fallback to original
+                this.asyncRefreshTokenStartUp(refreshToken, callback);
+            }
+        };
+
+        // Перегрузка с RefreshTokenCallback (аналогично)
+        TspManager.asyncRefreshTokenStartUp.overload(
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RefreshTokenCallback'
+        ).implementation = function (refreshToken, callback) {
+            logger.debug(DEBUG.HOOK + 'TspManager.asyncRefreshTokenStartUp (RefreshTokenCallback)');
+
+            try {
+                const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
+                const currentAccount = UserDbManager.getInstance(context).getCurrentAccount();
+
+                if (!currentAccount) {
+                    return this.asyncRefreshTokenStartUp(refreshToken, callback);
+                }
+
+                // reuse same responseItem as above
+                const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
+                const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
+                const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
+
+                const uid = currentAccount.getUserid();
+                const aid = currentAccount.getAccountId();
+                const tokens = generateAuthTokens(uid, aid);
+
+                const userInfo = UserInfo.$new();
+                userInfo.setUid(uid);
+                userInfo.setMobilePhone(currentAccount.getNumber());
+                userInfo.setNickName(currentAccount.getName());
+                userInfo.setUserName(currentAccount.getName());
+
+                const data = Data.$new();
+                data.setAccesstoken(tokens.access_token);
+                data.setRefreshtoken(tokens.refresh_token);
+                data.setUserInfo(userInfo);
+
+                const responseItem = AuthLoginResponseItem.$new();
+                responseItem.errorCode.value = 0;
+                responseItem.errorMsg.value = 'success';
+                responseItem.httpCode.value = 200;
+                responseItem.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(responseItem, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(responseItem, restResp);
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'asyncRefreshTokenStartUp RefreshTokenCallback: ' + e.message);
+                this.asyncRefreshTokenStartUp(refreshToken, callback);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.asyncRefreshTokenStartUp');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'asyncRefreshTokenStartUp: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
 function init() {
     ActivityThread = Java.use('android.app.ActivityThread');
-    RefreshTokenUtils = Java.use('com.qinggan.app.remote.utils.biz.RefreshTokenUtils');
     TspManager = Java.use('com.qinggan.tsp.TspManager');
     Response = Java.use('retrofit2.Response');
     RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
+    RestError = Java.use('com.qinggan.tsp.restmiddle.RestError');
 
-    const context = ActivityThread.currentApplication().getApplicationContext();
-    // Force flag during initialization
-    RefreshTokenUtils.getInstance(context).setTspConnect(true);
-    logger.debug(DEBUG.INIT + 'setTspConnect(true) called in init');
+    TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
+    TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
+    TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
+
+    context = ActivityThread.currentApplication().getApplicationContext();
+    logger.debug(DEBUG.INIT + 'TSPService init completed');
 }
 
 function main() {
@@ -957,14 +1326,9 @@ function main() {
 
     // Initialize default user first
     initializeDefaultUser();
-
-    hookSetTspConnect();
-    hookAutoLogin();
-    hookRefreshToken();
-
-    // Hook TspManager methods
-    hookGetQRRandomCode();
-    hookGetTencentLoginQrCode();
+    // QR-emuulation хуки не используются в текущей реализации (пользователи создаются через Broadcast Intent)
+    //hookGetQRRandomCode();
+    //hookGetTencentLoginQrCode();
     hookFindBindUserList();
     hookTencentPasswordLoginEncrypt();
     hookSyncDevice();
@@ -973,6 +1337,9 @@ function main() {
     hookGetUserSettingPreference();
     hookGetNewUserSettingPreference();
     hookQueryAccountInfo();
+
+    // NEW: Hook asyncRefreshTokenStartUp to bypass server calls
+    hookAsyncRefreshTokenStartUp();
 
     logger.info(INFO.STARTED);
 }
