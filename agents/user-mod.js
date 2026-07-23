@@ -4,14 +4,11 @@ import { INFO, DEBUG, ERROR } from './user-mod-log.js';
 import {
     DEFAULT_USER_FILE,
     USER_CONFIG_DIR,
-    USER_CONFIG_EXTENSION,
     runAgent,
-    loadConfig,
     saveUserConfig,
     loadUserConfig,
     initDefaultUser,
     getAndroidContext,
-    scheduleOnMainThreadSafe,
     createFakeJWT,
     generateAuthTokens,
 
@@ -27,8 +24,6 @@ const logger = new Logger('user-mod');
 let defaultUserData = null;
 let broadcastReceiver = null;
 // Cache for user settings: Map<userId, Map<deviceType+type, value>>
-let userSettingsCache = new Map();
-let ActivityThread = null;
 let Response = null;
 let RestResponse = null;
 let TspManager = null;
@@ -38,9 +33,6 @@ let AccountInfoBean = null;
 let RestError = null;
 let AfterLoginUtil = null;
 let LoginService = null;
-let TencentLoginResult = null;
-let TencentDataBean = null;
-let TencenUserInfoBean = null;
 let RefreshTokenUtils = null;
 let context = null;
 
@@ -72,25 +64,6 @@ function initializeDefaultUser() {
 }
 
 /**
- * Creates a fake RandomQRCodeResp object with dummy QR code
- * @param {string} dummyCode - Dummy QR code string
- * @returns {Object} RandomQRCodeResp instance
- */
-function createRandomQRCodeResp(dummyCode) {
-    try {
-        const RandomQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.RandomQRCodeResp');
-        const response = RandomQRCodeResp.$new();
-        response.setRandomCode(dummyCode);
-        logger.debug(DEBUG.QR_CODE_GENERATED + dummyCode);
-        return response;
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'createRandomQRCodeResp: ' + e.message);
-        logger.error(e.stack);
-        return null;
-    }
-}
-
-/**
  * Generates next available user ID (user_001, user_002, ...)
  * Scans existing files in USER_CONFIG_DIR to find next free number
  * @returns {string} Generated user ID
@@ -105,8 +78,8 @@ function generateNextUserId() {
             const files = dir.listFiles();
             for (let i = 0; i < files.length; i++) {
                 const fileName = files[i].getName();
-                // Match patterns like "user_001.json", "user_042.json"
-                const match = fileName.match(/^user_(\d+)\.json$/);
+                // Match patterns like "local_user_001.json", "local_user_042.json"
+                const match = fileName.match(/^local_user_(\d+)\.json$/);
                 if (match) {
                     const num = parseInt(match[1], 10);
                     if (num > maxNum) maxNum = num;
@@ -115,7 +88,7 @@ function generateNextUserId() {
         }
 
         const nextNum = maxNum + 1;
-        const userId = 'user_' + String(nextNum).padStart(3, '0');
+        const userId = 'local_user_' + String(nextNum).padStart(3, '0');
         logger.debug(DEBUG.USER_CREATING + userId);
         return userId;
     } catch (e) {
@@ -155,7 +128,7 @@ function deleteUserFromRoomDb(accountId) {
 
         // Use delUserByAid method which exists in original code
         userDbManager.delUserByAid(accountId);
-        logger.debug(DEBUG.USER_DELETED_FROM_DB + accountId);
+        logger.debug(INFO.USER_DELETED_FROM_DB + accountId);
         return true;
     } catch (e) {
         logger.error(ERROR.ROOM_DB_CHECK_FAILED + 'deleteUserFromRoomDb: ' + e.message);
@@ -166,7 +139,7 @@ function deleteUserFromRoomDb(accountId) {
 
 /**
  * Creates accountInfo Java object for a user
- * @param {string} userId - User ID
+ * @param {string} userId - User ID (format: local_user_xxx)
  * @param {Object} userData - User data from file
  * @returns {Object|null} accountInfo Java instance or null
  */
@@ -174,8 +147,8 @@ function createAccountInfo(userId, userData) {
     try {
         const info = AccountInfoBean.$new();
 
-        // Set common fields - use local_ prefix for non-server accounts
-        const accountId = userData.account_id || ('local_' + userId.replace('user_', ''));
+        // accountId equals userId for local users (local_user_xxx format)
+        const accountId = userData.account_id || userId;
 
         info.setUserid(userData.qr_uid || 0);
         info.setAccountId(accountId);
@@ -283,7 +256,7 @@ function createOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
             isOwner               // isOwner
         );
 
-        logger.debug(DEBUG.DIRECT_ACCOUNT_CREATION + userId);
+        logger.debug(INFO.DIRECT_ACCOUNT_CREATION + userId);
         return true;
     } catch (e) {
         logger.error(ERROR.DIRECT_CALL_FAILED + 'UserDbManager.createUser: ' + e.message);
@@ -389,9 +362,9 @@ function createUser(requestedUserId, filePath, token) {
         // Update user_id in data
         userData.user_id = userId;
 
-        // Generate account_id if not present (use local_ prefix for managed users)
+        // Generate account_id if not present (equals userId for local users)
         if (!userData.account_id) {
-            userData.account_id = 'local_' + userId.replace('user_', '');
+            userData.account_id = userId;
         }
 
         userData.updated_at = new Date().toISOString();
@@ -440,7 +413,7 @@ function createUser(requestedUserId, filePath, token) {
                     }
                 }
             } catch (e) {
-                logger.debug(DEBUG.ROOM_DB_CHECK_FAILED + 'Using default is_owner: ' + isCarOwner);
+                logger.debug(ERROR.ROOM_DB_CHECK_FAILED + 'Using default is_owner: ' + isCarOwner);
                 logger.error(e.stack);
             }
 
@@ -468,7 +441,7 @@ function createUser(requestedUserId, filePath, token) {
                     logger.error('Stack trace: ' + e.stack);
                 }
             } else {
-                logger.debug(DEBUG.ACCOUNT_INFO_FAILED + 'AccountInfo is null, loginSuccess skipped');
+                logger.debug(ERROR.ACCOUNT_INFO_FAILED + 'AccountInfo is null, loginSuccess skipped');
             }
         } catch (e) {
             logger.error(ERROR.DIRECT_CALL_FAILED + 'AfterLoginUtil.createOrUpdateLocalAccountLock: ' + e.message);
@@ -499,8 +472,8 @@ function createUser(requestedUserId, filePath, token) {
  */
 function deleteUser(userId) {
     try {
-        // Get account_id for Room DB lookup
-        const accountId = 'local_' + userId.replace('user_', '');
+        // Get account_id - equals userId for local users
+        const accountId = userId;
         // Delete from Room DB first
         deleteUserFromRoomDb(accountId);
 
@@ -544,11 +517,12 @@ function restoreUsers() {
         for (let i = 0; i < files.length; i++) {
             const file = files[i];
             const fileName = file.getName();
-            const match = fileName.match(/^user_(\d+)\.json$/);
+            // Match pattern: local_user_001.json
+            const match = fileName.match(/^local_user_(\d+)\.json$/);
 
             if (match && !file.isDirectory()) {
-                const userId = fileName.slice(0, -5); // Remove .json
-                const accountId = 'local_' + userId.replace('user_', '');
+                const userId = fileName.slice(0, -5); // Remove .json (equals accountId for local users)
+                const accountId = userId;
 
                 // Check Room DB for existing user
                 const existsInDb = checkUserInRoomDb(accountId);
@@ -758,38 +732,6 @@ function unregisterBroadcastReceiver() {
 }
 
 /**
- * Creates a fake TencentQRCodeResp Java object with dummy QR data
- * @param {string} dummyQrText - Dummy QR text code
- * @param {string} dummyCookie - Dummy cookie for QR scanning
- * @param {number} interval - Scan interval in seconds
- * @returns {Object} TencentQRCodeResp instance
- */
-function createTencentQRCodeResp(dummyQrText, dummyCookie, interval) {
-    try {
-        const TencentQRCodeResp = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp');
-        const DataBean = Java.use('com.qinggan.tsp.models.vcm.TencentQRCodeResp$DataBean');
-
-        const response = TencentQRCodeResp.$new();
-        response.setStatusCode('0');
-        response.setStatusMessage('success');
-
-        const data = DataBean.$new();
-        data.setQrText(dummyQrText);
-        data.setCookie(dummyCookie);
-        data.setInterval(interval);
-
-        response.setData(data);
-
-        logger.debug(DEBUG.QR_CODE_GENERATED + 'TencentQRCodeResp created with qrText=' + dummyQrText);
-        return response;
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'createTencentQRCodeResp: ' + e.message);
-        logger.error('Stack trace: ' + e.stack);
-        return null;
-    }
-}
-
-/**
  * Gets AuthLoginFileMessage from /private/configs/token/loginToken
  * @returns {Object|null} AuthLoginFileMessage or null if not found
  */
@@ -910,103 +852,6 @@ function isAccessTokenExpired(accessToken) {
 }
 
 /**
- * Generates a fresh AuthLoginResponseItem with new JWT tokens
- * @param {Object} userData - User data with uid and aid
- * @returns {Object|null} New AuthLoginResponseItem or null on failure
- */
-function generateFreshAuthLoginResponseItem(userData) {
-    try {
-        const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
-        const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
-        const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
-
-        // Extract uid and aid from user data
-        const uid = userData.qr_uid || 1001;
-        const aid = userData.account_id || ('local_' + (userData.user_id || 'unknown'));
-
-        // Generate new JWT tokens with proper TokenUserInfo payload
-        const farFuture = 9999999999; // ~2286 year
-
-        // Access token - shorter expiration for demo
-        const accessTokenPayload = {
-            exp: farFuture,
-            uid: uid,
-            aid: aid,
-            lid: 'pateo',
-            lty: 1,
-            did: '0000000000000000',
-            dty: 0,
-            jti: 'jwt-' + Date.now(),
-            rti: 'refresh-' + Date.now()
-        };
-
-        // Refresh token - eternal
-        const refreshTokenPayload = {
-            exp: farFuture,
-            uid: uid,
-            aid: aid,
-            lid: 'pateo',
-            lty: 1,
-            did: '0000000000000000',
-            dty: 0,
-            jti: 'refresh-jwt-' + Date.now(),
-            rti: 'refresh-' + Date.now()
-        };
-
-        // Create fake JWT tokens
-        const Base64 = Java.use('android.util.Base64');
-        const StringClass = Java.use('java.lang.String');
-
-        // Helper function to create JWT from payload
-        function createJWT(payload) {
-            const Header = { alg: 'HS256', typ: 'JWT' };
-
-            const headerBytes = StringClass.$new(JSON.stringify(Header)).getBytes('UTF-8');
-            const headerB64Bytes = Base64.encode(headerBytes, 2); // NO_WRAP
-            const headerB64 = StringClass.$new(headerB64Bytes);
-
-            const payloadBytes = StringClass.$new(JSON.stringify(payload)).getBytes('UTF-8');
-            const payloadB64Bytes = Base64.encode(payloadBytes, 2);
-            const payloadB64 = StringClass.$new(payloadB64Bytes);
-
-            return headerB64.toString() + '.' + payloadB64.toString() + '.fake_signature';
-        }
-
-        const newAccessToken = createJWT(accessTokenPayload);
-        const newRefreshToken = createJWT(refreshTokenPayload);
-
-        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'generated fresh tokens for uid=' + uid);
-
-        // Create UserInfo
-        const userInfo = UserInfo.$new();
-        userInfo.setUid(uid);
-        userInfo.setMobilePhone(userData.qr_mobile || '+79000000000');
-        userInfo.setNickName(userData.qr_nick || 'User');
-        userInfo.setUserName(userData.qr_nick || 'User');
-        userInfo.setAvatar('https://img.dsmp.voyah.com.cn/img/wechat-miniprogram/defaultUserLogo.png');
-
-        // Create Data
-        const data = Data.$new();
-        data.setAccesstoken(newAccessToken);
-        data.setRefreshtoken(newRefreshToken);
-        data.setUserInfo(userInfo);
-
-        // Create AuthLoginResponseItem
-        const authItem = AuthLoginResponseItem.$new();
-        authItem.errorCode.value = 0;
-        authItem.errorMsg.value = 'success';
-        authItem.httpCode.value = 200;
-        authItem.setData(data);
-
-        return authItem;
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'generateFreshAuthLoginResponseItem failed: ' + e.message);
-        logger.error(e.stack);
-        return null;
-    }
-}
-
-/**
  * Hooks RefreshTokenUtils methods to properly handle token refresh in offline mode:
  * - setTspConnect(true): forces TSP connection true (bypasses server check)
  * - autoLogin(): checks if tokens expired, generates fresh tokens if needed
@@ -1073,7 +918,7 @@ function hookAutoLogin() {
                     };
 
                     // Generate fresh AuthLoginResponseItem with new tokens
-                    const freshAuthItem = generateFreshAuthLoginResponseItem(userData);
+                    const freshAuthItem = createFakeAuthLoginResponseItem(userData);
 
                     if (!freshAuthItem) {
                         logger.error(ERROR.HOOK_FAILED + 'autoLogin: failed to generate fresh auth item');
@@ -1146,7 +991,7 @@ function hookRefreshToken() {
                     };
 
                     // Generate fresh AuthLoginResponseItem with new tokens
-                    const freshAuthItem = generateFreshAuthLoginResponseItem(userData);
+                    const freshAuthItem = createFakeAuthLoginResponseItem(userData);
 
                     if (!freshAuthItem) {
                         logger.error(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: failed to generate fresh auth item');
@@ -1211,79 +1056,7 @@ function hookRequestCheckPassword() {
     }
 }
 
-/**
- * Hook for TencentLoginAfterUtil.tencentQRLoginSuccess
- * Intercepts QR login flow and injects custom user data instead of calling the server
- *
- * This is the HIGH-LEVEL hook that preserves all app infrastructure:
- * - Switch account
- * - UI updates
- * - QGBus events
- * - Device binding request (if owner doesn't exist)
- */
-function hookTencentQRLoginSuccess() {
-    try {
-        const TencentLoginAfterUtil = Java.use('com.qinggan.app.remote.utils.biz.TencentLoginAfterUtil');
-
-        // tencentQRLoginSuccess(LoginService, TencentLoginResult.DataBean)
-        TencentLoginAfterUtil.tencentQRLoginSuccess.overload(
-            'com.qinggan.app.login.LoginService',
-            'com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean'
-        ).implementation = function (loginService, tencentLoginResultData) {
-            logger.debug(DEBUG.HOOK_INSTALLED + 'TencentLoginAfterUtil.tencentQRLoginSuccess');
-
-            try {
-                if (!defaultUserData) {
-                    logger.debug('defaultUserData not initialized, using original flow');
-                    return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
-                }
-
-                // Check if we should inject custom user data (local_ accounts)
-                const accountId = tencentLoginResultData.getUserInfo().getAid();
-                const isManagedUser = accountId && accountId.toString().startsWith('local_');
-
-                if (!isManagedUser) {
-                    logger.debug('Account is not managed (not local_*), using original flow');
-                    return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
-                }
-
-                // Inject custom user data
-                logger.info('Injecting custom user data for account: ' + accountId);
-
-                // Create fake AuthLoginResponseItem from defaultUserData
-                const authLoginResponseItem = createFakeAuthLoginResponseItem(defaultUserData);
-                if (!authLoginResponseItem) {
-                    logger.error('Failed to create AuthLoginResponseItem');
-                    return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
-                }
-
-                // Call original method with fake data - this triggers the full login flow
-                const result = this.tencentQRLoginSuccess(loginService, authLoginResponseItem);
-
-                if (result) {
-                    logger.info('Custom user injected successfully via QR login flow');
-                } else {
-                    logger.debug('QR login returned false, but custom user may still be created');
-                }
-
-                return result;
-            } catch (e) {
-                logger.error('Error in tencentQRLoginSuccess hook: ' + e.message);
-                logger.error('Stack trace: ' + e.stack);
-                // Fallback to original
-                return this.tencentQRLoginSuccess(loginService, tencentLoginResultData);
-            }
-        };
-
-        logger.debug(DEBUG.HOOK_INSTALLED + 'TencentLoginAfterUtil.tencentQRLoginSuccess');
-    } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'TencentLoginAfterUtil.tencentQRLoginSuccess: ' + e.message);
-        logger.error(e.stack);
-    }
-}
-
 function init() {
-    ActivityThread = Java.use('android.app.ActivityThread');
     Response = Java.use('retrofit2.Response');
     RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
     TspManager = Java.use('com.qinggan.tsp.TspManager');
@@ -1294,11 +1067,10 @@ function init() {
     AfterLoginUtil = Java.use('com.qinggan.app.remote.utils.biz.AfterLoginUtil');
     RefreshTokenUtils = Java.use('com.qinggan.app.remote.utils.biz.RefreshTokenUtils');
     LoginService = Java.use('com.qinggan.app.login.LoginService');
-    TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
-    TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
-    TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
 
     context = getAndroidContext(logger);
+    // Initialize default user first
+    initializeDefaultUser();
 }
 
 /**
@@ -1309,16 +1081,11 @@ function main() {
 
     init();
 
-    // Initialize default user first
-    initializeDefaultUser();
     // Hook RefreshTokenUtils to force offline mode (bypass server checks)
     hookSetTspConnect();
     //hookAutoLogin();
     //hookRefreshToken();
     hookRequestCheckPassword();
-    // Password check now handled by TspManager.tencentPasswordLoginEncrypt in tsp-service-mod.js
-    // Hook TencentLoginAfterUtil for intercepting QR login flow and injecting custom user data
-    hookTencentQRLoginSuccess();
     // Register Broadcast Receiver for user management commands
     registerBroadcastReceiver();
 
