@@ -28,6 +28,39 @@ import { LANGUAGE_CONFIG_PATH, LoadTextFile } from './utils.js';
 require('./utils.js');
 ```
 
+## Shared Utilities (lib/utils.js)
+
+Common utilities available for all agents via ES6 imports:
+
+### User Management
+- `saveUserConfig(userId, userData, logger)` - Save user data to `/private/configs/{userId}.json`
+- `loadUserConfig(userId, logger)` - Load user data from JSON file
+- `initDefaultUser(logger)` - Load default user template from resource file
+- `generateAuthTokens(uid, aid)` - Generate JWT access/refresh tokens with TokenUserInfo payload
+
+### Token Parser Utilities
+- `parseJWTToken(token, logger)` - Parse JWT token and extract user info (uid, aid, exp, etc.)
+- `isAccessTokenExpired(accessToken, logger)` - Check if access token is expired (with 5min buffer)
+
+**Note:** Frida automatically caches classes loaded via `Java.use()`, so repeated calls to load the same class are efficient.
+
+### Android Context
+- `getAndroidContext(logger)` - Get application context using ActivityThread (recommended approach)
+- `scheduleOnMainThreadSafe(fn, logger)` - Schedule function on main thread with test environment fallback
+
+### Configuration Loading
+- `loadConfig(defaultPath, logger)` - Load and parse JSON config from file or parameters
+- `getConfig(defaultPath)` - Get raw config content as string
+
+### Helper Functions
+- `createFakeJWT(payloadObj)` - Create fake JWT token (header.payload.signature)
+- `setFieldValue(obj, fieldName, value)` / `getFieldValue(obj, fieldName)` - Safe field access with .value fallback
+- `registerClassSafe(classConfig, fallbackClassName, logger)` - Register class with test environment fallback
+
+### Agent Lifecycle
+- `runAgent(main)` - Setup rpc.exports.init() and start agent in Java.perform()
+- `setRpcParams(params)` / `getRpcParams()` - Manage parameters from frida-inject --parameters
+
 ## Commands
 
 ```bash

@@ -11,7 +11,7 @@ import {
     getAndroidContext,
     createFakeJWT,
     generateAuthTokens,
-
+    parseJWTToken,
 } from '../lib/utils.js';
 
 // === Broadcast Intent commands ===
@@ -35,6 +35,46 @@ let AfterLoginUtil = null;
 let LoginService = null;
 let RefreshTokenUtils = null;
 let context = null;
+
+/**
+ * Checks if access token is expired using TokenParser
+ * @param {string} accessToken - JWT access token
+ * @param {Object} [customLogger] - Optional custom logger instance
+ * @returns {boolean} True if token is expired or invalid, false if still valid
+ */
+function isAccessTokenExpired(accessToken, customLogger = null) {
+    const log = customLogger || logger;
+
+    try {
+        if (!accessToken || accessToken.length === 0) {
+            log.debug(DEBUG.TOKEN_EMPTY);
+            return true;
+        }
+
+        const tokenInfo = parseJWTToken(accessToken, log);
+
+        if (!tokenInfo) {
+            log.debug(DEBUG.TOKEN_PARSE_FAILED + 'cannot parse token');
+            return true;
+        }
+
+        // Get expired time from JWT payload (exp field is in seconds)
+        const expTime = tokenInfo.exp * 1000; // Convert to milliseconds
+        const currentTime = Java.use('java.lang.System').currentTimeMillis();
+
+        // Token is expired if it will expire within 5 minutes (300000 ms)
+        const buffer = 300000;
+        const isExpired = (expTime - currentTime) < buffer;
+
+        log.debug(DEBUG.TOKEN_EXPIRY_CHECK + 'exp=' + expTime +
+            ', now=' + currentTime + ', expired=' + isExpired);
+
+        return isExpired;
+    } catch (e) {
+        log.warn(ERROR.TOKEN_EXPIRY_CHECK_FAILED + e.message);
+        return true; // Assume expired on error
+    }
+}
 
 /**
  * Initializes the default user data from template file
@@ -499,7 +539,7 @@ function deleteUser(userId) {
 
 /**
  * Restores all users from JSON files in USER_CONFIG_DIR using HIGH-LEVEL approach
- * Checks Room DB to avoid duplicates
+ * Checks Room DB to avoid duplicates, updates expired tokens for existing users
  * @returns {string[]} Array of restored user IDs
  */
 function restoreUsers() {
@@ -524,28 +564,62 @@ function restoreUsers() {
                 const userId = fileName.slice(0, -5); // Remove .json (equals accountId for local users)
                 const accountId = userId;
 
-                // Check Room DB for existing user
-                const existsInDb = checkUserInRoomDb(accountId);
-
-                if (existsInDb) {
-                    logger.debug(DEBUG.RESTORE_USER_SKIPPING + userId);
-                    continue;
-                }
-
-                logger.debug(DEBUG.RESTORE_USER_CREATING + userId);
-
-                // Load user data
-                const userData = loadUserConfig(userId, logger);
+                // Load user data from file first (needed for token check)
+                let userData = loadUserConfig(userId, logger);
                 if (!userData) {
                     logger.error(ERROR.USER_FILE_LOAD_FAILED + userId);
                     continue;
                 }
 
-                // Update timestamps
+                // Check Room DB for existing user
+                const existsInDb = checkUserInRoomDb(accountId);
+
+                // Check if tokens need refresh (missing or expired)
+                const tokensNeedRefresh = !userData.qr_token ||
+                    !userData.qr_refresh_token ||
+                    isAccessTokenExpired(userData.qr_token);
+
+                if (existsInDb) {
+                    if (tokensNeedRefresh) {
+                        logger.info(INFO.USER_TOKEN_REFRESHED + userId);
+
+                        // Generate fresh tokens
+                        const uid = userData.qr_uid || 0;
+                        const aid = userData.account_id || 'unknown';
+                        const tokens = generateAuthTokens(uid, aid);
+                        userData.qr_token = tokens.access_token;
+                        userData.qr_refresh_token = tokens.refresh_token;
+
+                        // Save updated tokens to JSON file
+                        saveUserConfig(userId, userData, logger);
+
+                        // Update user in Room DB with new tokens
+                        try {
+                            const accountInfoBean = createAccountInfo(userId, userData);
+
+                            if (accountInfoBean) {
+                                UserDbManager.getInstance(context).modifyUserInfoWithRefreshTime(accountInfoBean);
+                                logger.info(INFO.USER_UPDATED_IN_DB + userId);
+                            } else {
+                                logger.warn(DEBUG.ACCOUNT_INFO_GENERATED + 'Failed to create AccountInfoBean for: ' + userId);
+                            }
+                        } catch (e) {
+                            logger.error(ERROR.ROOM_DB_UPDATE_FAILED + 'modifyUserInfoWithRefreshTime: ' + e.message);
+                            logger.error('Stack trace: ' + e.stack);
+                        }
+                    } else {
+                        logger.debug(DEBUG.RESTORE_USER_SKIPPING + userId);
+                    }
+                    continue;
+                }
+
+                // User not in DB - create new
+                logger.debug(DEBUG.RESTORE_USER_CREATING + userId);
+
+                // Update timestamps and generate tokens if needed
                 userData.updated_at = new Date().toISOString();
 
-                // Generate auth tokens with proper TokenUserInfo payload for HIGH-LEVEL flow
-                if (!userData.qr_token || !userData.qr_refresh_token) {
+                if (tokensNeedRefresh) {
                     const uid = userData.qr_uid || 0;
                     const aid = userData.account_id || 'unknown';
                     const tokens = generateAuthTokens(uid, aid);
@@ -564,7 +638,6 @@ function restoreUsers() {
                 }
 
                 // Call AfterLoginUtil.createOrUpdateLocalAccountLock() with HIGH-LEVEL object
-
                 try {
                     AfterLoginUtil.createOrUpdateLocalAccountLock(
                         context,
@@ -815,39 +888,6 @@ function updateAuthDataInDB(context, authLoginResponseItem) {
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'updateAuthDataInDB failed: ' + e.message);
         logger.error(e.stack);
-    }
-}
-
-/**
- * Checks if access token is expired
- * @param {String} accessToken - JWT access token
- * @returns {boolean} True if token is expired or invalid
- */
-function isAccessTokenExpired(accessToken) {
-    try {
-        const TokenParser = Java.use('com.qinggan.app.common.utils.TokenParser');
-        const userInfo = TokenParser.getTokenUserInfo(accessToken);
-
-        if (!userInfo) {
-            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'isAccessTokenExpired: invalid token format');
-            return true;
-        }
-
-        // Get expired time from JWT payload (exp field is in seconds)
-        const expTime = userInfo.getExp() * 1000; // Convert to milliseconds
-        const currentTime = Java.use('java.lang.System').currentTimeMillis();
-
-        // Token is expired if it will expire within 5 minutes (300000 ms)
-        const buffer = 300000;
-        const isExpired = (expTime - currentTime) < buffer;
-
-        logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'isAccessTokenExpired: exp=' + expTime +
-            ', now=' + currentTime + ', expired=' + isExpired);
-
-        return isExpired;
-    } catch (e) {
-        logger.warn(DEBUG.REFRESH_TOKEN_UTILS + 'isAccessTokenExpired check failed: ' + e.message);
-        return true; // Assume expired on error
     }
 }
 

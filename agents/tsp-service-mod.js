@@ -10,6 +10,7 @@ import {
     generateAuthTokens,
     getAndroidContext,
     scheduleOnMainThreadSafe,
+    parseJWTToken,
 } from '../lib/utils.js';
 
 const ACCOUNT_INFO_PATH = '/private/configs/token/accountInfo';
@@ -23,7 +24,6 @@ let defaultUserData = null;
 let TencentLoginResult = null;
 let TencentDataBean = null;
 let TencenUserInfoBean = null;
-let TokenParser = null;
 
 let context = null;
 
@@ -1046,16 +1046,16 @@ function hookAsyncRefreshTokenStartUp() {
             logger.debug(DEBUG.HOOK + 'TspManager.asyncRefreshTokenStartUp (bypassing server)');
 
             try {
-                // Извлекаем uid и aid из refreshToken через TokenParser
-                const tokenUserInfo = TokenParser.getTokenUserInfo(refreshToken);
+                // Извлекаем uid и aid из refreshToken через общую функцию parseJWTToken
+                const tokenUserInfo = parseJWTToken(refreshToken, logger);
 
                 if (!tokenUserInfo) {
                     logger.warn(DEBUG.HOOK + 'Failed to parse token, skipping refresh');
                     return this.asyncRefreshTokenStartUp(refreshToken, callback);
                 }
 
-                const uid = tokenUserInfo.getUid();
-                const aid = tokenUserInfo.getAid();
+                const uid = tokenUserInfo.uid;
+                const aid = tokenUserInfo.aid;
 
                 logger.debug(DEBUG.HOOK + 'Token parsed: uid=' + uid + ', aid=' + aid);
 
@@ -1135,16 +1135,16 @@ function hookAsyncRefreshTokenStartUp() {
             logger.debug(DEBUG.HOOK + 'TspManager.asyncRefreshTokenStartUp (RefreshTokenCallback)');
 
             try {
-                // Извлекаем uid и aid из refreshToken через TokenParser
-                const tokenUserInfo = TokenParser.getTokenUserInfo(refreshToken);
+                // Извлекаем uid и aid из refreshToken через общую функцию parseJWTToken
+                const tokenUserInfo = parseJWTToken(refreshToken, logger);
 
                 if (!tokenUserInfo) {
                     logger.warn(DEBUG.HOOK + 'Failed to parse token, skipping refresh');
                     return this.asyncRefreshTokenStartUp(refreshToken, callback);
                 }
 
-                const uid = tokenUserInfo.getUid();
-                const aid = tokenUserInfo.getAid();
+                const uid = tokenUserInfo.uid;
+                const aid = tokenUserInfo.aid;
 
                 logger.debug(DEBUG.HOOK + 'Token parsed: uid=' + uid + ', aid=' + aid);
 
@@ -1214,6 +1214,168 @@ function hookAsyncRefreshTokenStartUp() {
     }
 }
 
+/**
+ * Hook for TspManager.saveFacePrintTencent - saves face ID to user JSON file
+ * Emulates server registration of face print for offline mode
+ */
+function hookSaveFacePrint() {
+    try {
+        TspManager.saveFacePrintTencent.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (facePrintId, vin, cookie, callback) {
+            logger.debug(DEBUG.HOOK + 'TspManager.saveFacePrintTencent: ' + facePrintId);
+
+            try {
+                // Extract accountId from facePrintId (format: "local_user_001FACEID" -> "local_user_001")
+                const accountId = facePrintId.substring(0, facePrintId.length - 6);
+                logger.debug(DEBUG.HOOK + 'Extracted accountId: ' + accountId);
+
+                // Load user data from JSON file
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'User not found for face registration: ' + accountId);
+
+                    // Return error
+                    const error = RestError.$new();
+                    error.setMessage('User not found');
+                    callback.failure(error);
+                    return;
+                }
+
+                // Generate fake face ID (using timestamp as unique identifier)
+                const fakeFaceId = Date.now();
+                userData.face_id = fakeFaceId;
+
+                // Save updated user data back to JSON file
+                saveUserConfig(accountId, userData, logger);
+                logger.info(INFO.FACE_ID_SAVED + accountId + ' with face_id=' + fakeFaceId);
+                logger.debug(DEBUG.FACE_PRINT_REGISTERED + accountId);
+
+                // Create mock BaseBean success response
+                const BaseBean = Java.use('com.qinggan.tsp.models.common.BaseBean');
+                const response = BaseBean.$new();
+                response.statusCode.value = '0';
+                response.statusMessage.value = 'success';
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(response, restResp);
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'saveFacePrintTencent: ' + e.message);
+                logger.error(e.stack);
+
+                const error = RestError.$new();
+                error.setMessage(e.message);
+                callback.failure(error);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.saveFacePrintTencent');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'saveFacePrintTencent: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.eigenvalueLoginWithTencentFaceId - returns user data from JSON file
+ * Emulates server face authentication for offline mode
+ */
+function hookEigenvalueLoginWithTencentFaceId() {
+    try {
+        TspManager.eigenvalueLoginWithTencentFaceId.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (faceId, vin, callback) {
+            logger.debug(DEBUG.HOOK + 'TspManager.eigenvalueLoginWithTencentFaceId: ' + faceId);
+
+            try {
+                // Extract accountId from faceId (format: "local_user_001FACEID" -> "local_user_001")
+                const accountId = faceId.substring(0, faceId.length - 6);
+                logger.debug(DEBUG.HOOK + 'Extracted accountId from faceId: ' + accountId);
+
+                // Load user data from JSON file
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    logger.error(ERROR.FACE_LOGIN_FAILED + 'User not found: ' + accountId);
+
+                    const error = RestError.$new();
+                    error.setMessage('User not found');
+                    callback.failure(error);
+                    return;
+                }
+
+                // Check if face ID is registered
+                if (userData.face_id === -1 || userData.face_id === null || userData.face_id === undefined) {
+                    logger.error(ERROR.FACE_LOGIN_FAILED + 'Face ID not registered for user: ' + accountId);
+
+                    const error = RestError.$new();
+                    error.setMessage('Face ID not registered');
+                    callback.failure(error);
+                    return;
+                }
+
+                logger.debug(DEBUG.FACE_LOGIN_SUCCESS + accountId);
+
+                // Generate fresh JWT tokens for this user
+                const uid = userData.qr_uid || 1001;
+                const aid = userData.account_id || accountId;
+                const tokens = generateAuthTokens(uid, aid);
+
+                // Create TencentLoginResult with user data
+                const result = TencentLoginResult.$new();
+                result.statusCode.value = '0';
+                result.statusMessage.value = 'success';
+
+                const data = TencentDataBean.$new();
+                data.accesstoken.value = tokens.access_token;
+                data.refreshtoken.value = tokens.refresh_token;
+                data.cookie.value = userData.qr_cookie || '';
+
+                // Create UserInfo
+                const userInfo = TencenUserInfoBean.$new();
+                userInfo.uid.value = uid;
+                userInfo.mobilePhone.value = userData.qr_mobile || userData.number || '+79000000000';
+                userInfo.nickName.value = userData.qr_nick || userData.name || 'User';
+                userInfo.userName.value = userData.qr_nick || userData.name || 'User';
+                userInfo.avatar.value = userData.icon_path || userData.avatar_base64 || '';
+
+                data.userInfo.value = userInfo;
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(result, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(result, restResp);
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'eigenvalueLoginWithTencentFaceId: ' + e.message);
+                logger.error(e.stack);
+
+                const error = RestError.$new();
+                error.setMessage(e.message);
+                callback.failure(error);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.eigenvalueLoginWithTencentFaceId');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'eigenvalueLoginWithTencentFaceId: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
 function init() {
     TspManager = Java.use('com.qinggan.tsp.TspManager');
     Response = Java.use('retrofit2.Response');
@@ -1222,7 +1384,6 @@ function init() {
     TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
     TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
     TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
-    TokenParser = Java.use('com.qinggan.app.common.utils.TokenParser');
 
     context = getAndroidContext(logger);
     // Initialize default user first
@@ -1244,6 +1405,10 @@ function main() {
 
     // NEW: Hook asyncRefreshTokenStartUp to bypass server calls
     hookAsyncRefreshTokenStartUp();
+
+    // NEW: Face login hooks for offline mode
+    hookSaveFacePrint();
+    hookEigenvalueLoginWithTencentFaceId();
 
     logger.info(INFO.STARTED);
 }
