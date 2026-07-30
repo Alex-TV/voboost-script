@@ -3,6 +3,7 @@ import { DEBUG, INFO, ERROR } from './tsp-service-mod-log.js';
 import {
     USER_CONFIG_DIR,
     USER_CONFIG_EXTENSION,
+    runAgent,
     saveUserConfig,
     loadUserConfig,
     initDefaultUser,
@@ -24,6 +25,11 @@ let defaultUserData = null;
 let TencentLoginResult = null;
 let TencentDataBean = null;
 let TencenUserInfoBean = null;
+let AuthLoginResponseItem = null;
+let UserInfo = null;
+let Data = null;
+let BufferedReader = null;
+let FileReader = null;
 
 let context = null;
 
@@ -34,9 +40,6 @@ let context = null;
  */
 function getCurrentAccountData() {
     try {
-        const BufferedReader = Java.use('java.io.BufferedReader');
-        const FileReader = Java.use('java.io.FileReader');
-
         const fileReader = FileReader.$new(ACCOUNT_INFO_PATH);
         const bufferedReader = BufferedReader.$new(fileReader);
 
@@ -100,9 +103,6 @@ function getCurrentAccountData() {
  */
 function getCurrentAccountId() {
     try {
-        const BufferedReader = Java.use('java.io.BufferedReader');
-        const FileReader = Java.use('java.io.FileReader');
-
         const fileReader = FileReader.$new(ACCOUNT_INFO_PATH);
         const bufferedReader = BufferedReader.$new(fileReader);
 
@@ -145,8 +145,6 @@ function getCurrentAccountId() {
  * Initializes the default user data from template file
  */
 function initializeDefaultUser() {
-    logger.info(INFO.STARTING);
-
     try {
         // Load default user from template
         defaultUserData = initDefaultUser(logger);
@@ -380,6 +378,21 @@ function findUserByUID(uid, customLogger = null) {
     }
 }
 
+function hookVerifyTencentPassword() {
+    TspManager.verifyTencentPassword.overload(
+        'java.lang.String',
+        'java.lang.String',
+        'java.lang.String',
+        'com.qinggan.tsp.restmiddle.RestCallback'
+    ).implementation = function (vin, cookie, password, restCallback) {
+        logger.debug(DEBUG.HOOK + 'TspManager.verifyTencentPassword');
+        // callback BaseBean
+        this.verifyTencentPassword.call(this, vin, cookie, password, restCallback);
+    }
+
+    logger.debug(DEBUG.HOOK + 'TspManager.verifyTencentPassword installed');
+}
+
 /**
  * Hook for TspManager.findAllBindUserList/findH97BindUserList - returns users from JSON files
  */
@@ -393,8 +406,8 @@ function hookFindBindUserList() {
         ).implementation = function (deviceId, deviceType, restCallback) {
             logger.debug(DEBUG.HOOK + 'TspManager.findAllBindUserList');
 
-            const restCallbackClass = Java.use('com.qinggan.tsp.restmiddle.RestCallback');
-            let retainedCallback = Java.retain(Java.cast(restCallback, restCallbackClass))
+            const RestCallback = Java.use('com.qinggan.tsp.restmiddle.RestCallback');
+            let retainedCallback = Java.retain(Java.cast(restCallback, RestCallback))
 
             try {
                 // Get all users from JSON files
@@ -1084,10 +1097,6 @@ function hookAsyncRefreshTokenStartUp() {
                 const tokens = generateAuthTokens(uid, aid);
 
                 // Создаём фейковый AuthLoginResponseItem с новыми токенами
-                const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
-                const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
-                const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
-
                 // Создаём UserInfo
                 const userInfo = UserInfo.$new();
                 userInfo.setUid(uid);
@@ -1173,10 +1182,6 @@ function hookAsyncRefreshTokenStartUp() {
                 const tokens = generateAuthTokens(uid, aid);
 
                 // reuse same responseItem as above
-                const AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
-                const UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
-                const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
-
                 const userInfo = UserInfo.$new();
                 userInfo.setUid(uid);
                 userInfo.setMobilePhone(userData.qr_mobile || userData.number || '+79000000000');
@@ -1376,6 +1381,69 @@ function hookEigenvalueLoginWithTencentFaceId() {
     }
 }
 
+function traceAllTspManagerMethods() {
+    try {
+        const TspManager = Java.use('com.qinggan.tsp.TspManager');
+        const methods = TspManager.class.getDeclaredMethods();
+        let hookedCount = 0;
+
+        logger.debug('[TRACE] Начинаю трассировку всех методов TspManager...');
+
+        for (let i = 0; i < methods.length; i++) {
+            const m = methods[i];
+            const methodName = m.getName();
+
+            // Пропускаем системные и шумные методы
+            if (methodName.startsWith('$') || methodName === 'class' ||
+                methodName === 'wait' || methodName === 'notify' ||
+                methodName === 'hashCode' || methodName === 'equals' || methodName === 'toString') {
+                continue;
+            }
+
+            try {
+                const overloads = TspManager[methodName].overloads;
+                for (let j = 0; j < overloads.length; j++) {
+                    overloads[j].implementation = function () {
+                        try {
+                            // БЕЗОПАСНОЕ преобразование аргументов в строку
+                            const args = [];
+                            for (let k = 0; k < arguments.length; k++) {
+                                let argStr = 'null';
+                                if (arguments[k] !== null && arguments[k] !== undefined) {
+                                    try {
+                                        argStr = arguments[k].toString();
+                                    } catch (e) {
+                                        // Если toString() падает, берем имя класса Frida
+                                        argStr = '[Object: ' + (arguments[k].$className || 'Unknown') + ']';
+                                    }
+                                }
+                                args.push(argStr);
+                            }
+                            logger.debug(`[TRACE] >>> ВЫЗОВ: ${methodName}(${args.join(', ')})`);
+                        } catch (logError) {
+                            logger.error(`[TRACE] Ошибка логирования в ${methodName}: ${logError.message}`);
+                        }
+
+                        // БЕЗОПАСНЫЙ вызов оригинального метода
+                        try {
+                            return overloads[j].apply(this, arguments);
+                        } catch (applyError) {
+                            logger.error(`[TRACE] Ошибка выполнения оригинала ${methodName}: ${applyError.message}`);
+                            throw applyError; // Пробрасываем ошибку дальше, чтобы приложение знало
+                        }
+                    };
+                    hookedCount++;
+                }
+            } catch (e) {
+                // Игнорируем методы, которые нельзя перехватить стандартным способом
+            }
+        }
+        logger.info(`[TRACE] Успешно перехвачено ${hookedCount} методов TspManager`);
+    } catch (e) {
+        logger.error(`[TRACE] Глобальная ошибка при трассировке TspManager: ${e.message}`);
+    }
+}
+
 function init() {
     TspManager = Java.use('com.qinggan.tsp.TspManager');
     Response = Java.use('retrofit2.Response');
@@ -1384,6 +1452,11 @@ function init() {
     TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
     TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
     TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
+    AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
+    UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
+    Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
+    BufferedReader = Java.use('java.io.BufferedReader');
+    FileReader = Java.use('java.io.FileReader');
 
     context = getAndroidContext(logger);
     // Initialize default user first
@@ -1394,6 +1467,10 @@ function main() {
     logger.info(INFO.STARTING);
     init();
 
+    //traceAllTspManagerMethods();
+
+    hookVerifyTencentPassword();
+
     hookFindBindUserList();
     hookTencentPasswordLoginEncrypt();
     hookSyncDevice();
@@ -1403,10 +1480,10 @@ function main() {
     hookGetNewUserSettingPreference();
     hookQueryAccountInfo();
 
-    // NEW: Hook asyncRefreshTokenStartUp to bypass server calls
+    // // NEW: Hook asyncRefreshTokenStartUp to bypass server calls
     hookAsyncRefreshTokenStartUp();
 
-    // NEW: Face login hooks for offline mode
+    // // NEW: Face login hooks for offline mode
     hookSaveFacePrint();
     hookEigenvalueLoginWithTencentFaceId();
 

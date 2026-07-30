@@ -4,14 +4,15 @@ import { INFO, DEBUG, ERROR } from './user-mod-log.js';
 import {
     DEFAULT_USER_FILE,
     USER_CONFIG_DIR,
+    USER_CONFIG_EXTENSION,
     runAgent,
     saveUserConfig,
     loadUserConfig,
     initDefaultUser,
     getAndroidContext,
-    createFakeJWT,
     generateAuthTokens,
     parseJWTToken,
+    scheduleOnMainThreadSafe,
 } from '../lib/utils.js';
 
 // === Broadcast Intent commands ===
@@ -19,6 +20,9 @@ const BROADCAST_CREATE_USER = 'ru.voboost.CREATE_USER';
 const BROADCAST_DELETE_USER = 'ru.voboost.DELETE_USER';
 const BROADCAST_RESTORE_USERS = 'ru.voboost.RESTORE_USERS';
 const BROADCAST_LIST_USERS = 'ru.voboost.LIST_USERS';
+const ACCOUNT_INFO_PATH = '/private/configs/token/accountInfo';
+const DEFAULT_PASSWORD = '000000';
+const DEFAULT_AVATAR = 'https://img.dsmp.voyah.com.cn/img/wechat-miniprogram/defaultUserLogo.png';
 
 const logger = new Logger('user-mod');
 let defaultUserData = null;
@@ -34,6 +38,15 @@ let RestError = null;
 let AfterLoginUtil = null;
 let LoginService = null;
 let RefreshTokenUtils = null;
+let LoginTokenSaveUtil = null;
+let TencentLoginResult = null;
+let TencentDataBean = null;
+let TencenUserInfoBean = null;
+let AuthLoginResponseItem = null;
+let UserInfo = null;
+let Data = null;
+let BufferedReader = null;
+let FileReader = null;
 let context = null;
 
 /**
@@ -42,19 +55,17 @@ let context = null;
  * @param {Object} [customLogger] - Optional custom logger instance
  * @returns {boolean} True if token is expired or invalid, false if still valid
  */
-function isAccessTokenExpired(accessToken, customLogger = null) {
-    const log = customLogger || logger;
-
+function isAccessTokenExpired(accessToken) {
     try {
         if (!accessToken || accessToken.length === 0) {
-            log.debug(DEBUG.TOKEN_EMPTY);
+            logger.debug(DEBUG.TOKEN_EMPTY);
             return true;
         }
 
         const tokenInfo = parseJWTToken(accessToken, log);
 
         if (!tokenInfo) {
-            log.debug(DEBUG.TOKEN_PARSE_FAILED + 'cannot parse token');
+            logger.debug(DEBUG.TOKEN_PARSE_FAILED + 'cannot parse token');
             return true;
         }
 
@@ -66,12 +77,12 @@ function isAccessTokenExpired(accessToken, customLogger = null) {
         const buffer = 300000;
         const isExpired = (expTime - currentTime) < buffer;
 
-        log.debug(DEBUG.TOKEN_EXPIRY_CHECK + 'exp=' + expTime +
+        logger.debug(DEBUG.TOKEN_EXPIRY_CHECK + 'exp=' + expTime +
             ', now=' + currentTime + ', expired=' + isExpired);
 
         return isExpired;
     } catch (e) {
-        log.warn(ERROR.TOKEN_EXPIRY_CHECK_FAILED + e.message);
+        logger.warn(ERROR.TOKEN_EXPIRY_CHECK_FAILED + e.message);
         return true; // Assume expired on error
     }
 }
@@ -80,8 +91,6 @@ function isAccessTokenExpired(accessToken, customLogger = null) {
  * Initializes the default user data from template file
  */
 function initializeDefaultUser() {
-    logger.info(INFO.STARTING);
-
     try {
         // Load default user from template
         defaultUserData = initDefaultUser(logger);
@@ -165,7 +174,6 @@ function checkUserInRoomDb(accountId) {
 function deleteUserFromRoomDb(accountId) {
     try {
         const userDbManager = UserDbManager.getInstance(context);
-
         // Use delUserByAid method which exists in original code
         userDbManager.delUserByAid(accountId);
         logger.debug(INFO.USER_DELETED_FROM_DB + accountId);
@@ -188,15 +196,13 @@ function createAccountInfo(userId, userData) {
         const info = AccountInfoBean.$new();
 
         // accountId equals userId for local users (local_user_xxx format)
-        const accountId = userData.account_id || userId;
-
-        info.setUserid(userData.qr_uid || 0);
-        info.setAccountId(accountId);
+        info.setUserid(userData.user_id || 0);
+        info.setAccountId(userData.account_id || userId);
         info.setGuest(false);
         info.setOwner(userData.is_owner || false);
-        info.setName(userData.qr_nick || 'User');
-        info.setNumber(userData.qr_mobile || '');
-        info.setIconPath('');
+        info.setName(userData.name || 'User');
+        info.setNumber(userData.number || '');
+        info.setIconPath(userData.icon_path || DEFAULT_AVATAR);
 
         logger.debug(DEBUG.ACCOUNT_INFO_GENERATED + userId);
         return info;
@@ -218,8 +224,8 @@ function createLoginToken(userData) {
         const token = TokenBean.$new();
 
         // Используем публичные сеттеры напрямую
-        token.setToken(userData.qr_token || userData.access_token || '');
-        token.setRefreshToken(userData.qr_refresh_token || userData.refresh_token || '');
+        token.setToken(userData.access_token || '');
+        token.setRefreshToken(userData.refresh_token || '');
         token.setErrorStr('');
 
         // Устанавливаем "вечное" время жизни токена (далеко в будущее)
@@ -227,7 +233,7 @@ function createLoginToken(userData) {
         const farFuture = 9999999999999; // ~2286 год
         token.setExpiredTime(farFuture);
 
-        logger.debug(DEBUG.LOGIN_TOKEN_GENERATED + 'uid=' + (userData.qr_uid || 'unknown'));
+        logger.debug(DEBUG.LOGIN_TOKEN_GENERATED + 'uid=' + (userData.user_id || 'unknown'));
         return token;
     } catch (e) {
         logger.error(ERROR.LOGIN_TOKEN_FAILED + 'createLoginToken: ' + e.message);
@@ -275,7 +281,7 @@ function createOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
         const uid = accountInfo.getUserid();
         const mobilePhone = accountInfo.getNumber();
         const nickName = accountInfo.getName();
-        const avatar = accountInfo.getIconPath();
+        const avatar = accountInfo.getIconPath() || DEFAULT_AVATAR;
         const isOwner = accountInfo.isOwner();
 
         // Use accessToken from loginToken or accountInfo
@@ -287,12 +293,12 @@ function createOrUpdateLocalAccountLock(accountInfo, loginToken, userId) {
             String(uid),          // userid
             -1,                   // faceid (no face data)
             0,                    // soundid (no voice data)
-            accessToken || '',    // accessToken
-            refreshToken || '',   // refreshToken
+            accessToken,          // accessToken
+            refreshToken,         // refreshToken
             accountId,            // accountId (aid)
             nickName,             // userName (name)
             mobilePhone,          // phone (number)
-            avatar || '',         // iconPath (avatar)
+            avatar,               // iconPath (avatar)
             isOwner               // isOwner
         );
 
@@ -316,7 +322,7 @@ function createFakeAuthLoginResponseItem(userData) {
         const Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
 
         // Generate auth tokens with proper TokenUserInfo payload
-        const uid = userData.qr_uid || 0;
+        const uid = userData.user_id || 0;
         const aid = userData.account_id || 'unknown';
         const tokens = generateAuthTokens(uid, aid);
 
@@ -334,11 +340,11 @@ function createFakeAuthLoginResponseItem(userData) {
 
         // Create UserInfo from user data
         const userInfo = UserInfo.$new();
-        userInfo.setUid(userData.qr_uid || 1001);
-        userInfo.setMobilePhone(userData.qr_mobile || '+79000000000');
-        userInfo.setNickName(userData.qr_nick || 'User');
-        userInfo.setUserName(userData.qr_nick || 'User');
-        userInfo.setAvatar('https://img.dsmp.voyah.com.cn/img/wechat-miniprogram/defaultUserLogo.png');
+        userInfo.setUid(userData.user_id || 1001);
+        userInfo.setMobilePhone(userData.number || '+79000000000');
+        userInfo.setNickName(userData.name || 'User');
+        userInfo.setUserName(userData.name || 'User');
+        userInfo.setAvatar(DEFAULT_AVATAR);
 
         // Create Data with generated tokens
         const data = Data.$new();
@@ -388,7 +394,9 @@ function createUser(requestedUserId, filePath, token) {
                 content += line + '\n';
             }
             reader.close();
-            if (content.endsWith('\n')) content = content.slice(0, -1);
+            if (content.endsWith('\n')) {
+                content = content.slice(0, -1);
+            }
             userData = JSON.parse(content);
             logger.info(INFO.USER_CREATED_FROM_FILE + userId);
         } else if (defaultUserData) {
@@ -411,17 +419,17 @@ function createUser(requestedUserId, filePath, token) {
 
         // Handle token - always ensure both tokens exist with proper TokenUserInfo payload
         if (token) {
-            userData.qr_token = token;
+            userData.access_token = token;
             logger.debug(DEBUG.TOKEN_GENERATED + userId);
         }
 
         // Generate auth tokens with proper TokenUserInfo payload for HIGH-LEVEL flow
-        if (!userData.qr_token || !userData.qr_refresh_token) {
-            const uid = userData.qr_uid || 0;
+        if (!userData.access_token || !userData.refresh_token) {
+            const uid = userData.user_id || 0;
             const aid = userData.account_id || 'unknown';
             const tokens = generateAuthTokens(uid, aid);
-            userData.qr_token = tokens.access_token;
-            userData.qr_refresh_token = tokens.refresh_token;
+            userData.access_token = tokens.access_token;
+            userData.refresh_token = tokens.refresh_token;
             logger.debug(DEBUG.TOKEN_GENERATED + userId);
         }
 
@@ -575,20 +583,20 @@ function restoreUsers() {
                 const existsInDb = checkUserInRoomDb(accountId);
 
                 // Check if tokens need refresh (missing or expired)
-                const tokensNeedRefresh = !userData.qr_token ||
-                    !userData.qr_refresh_token ||
-                    isAccessTokenExpired(userData.qr_token);
+                const tokensNeedRefresh = !userData.access_token ||
+                    !userData.refresh_token ||
+                    isAccessTokenExpired(userData.access_token);
 
                 if (existsInDb) {
                     if (tokensNeedRefresh) {
                         logger.info(INFO.USER_TOKEN_REFRESHED + userId);
 
                         // Generate fresh tokens
-                        const uid = userData.qr_uid || 0;
+                        const uid = userData.user_id || 0;
                         const aid = userData.account_id || 'unknown';
                         const tokens = generateAuthTokens(uid, aid);
-                        userData.qr_token = tokens.access_token;
-                        userData.qr_refresh_token = tokens.refresh_token;
+                        userData.access_token = tokens.access_token;
+                        userData.refresh_token = tokens.refresh_token;
 
                         // Save updated tokens to JSON file
                         saveUserConfig(userId, userData, logger);
@@ -620,11 +628,11 @@ function restoreUsers() {
                 userData.updated_at = new Date().toISOString();
 
                 if (tokensNeedRefresh) {
-                    const uid = userData.qr_uid || 0;
+                    const uid = userData.user_id || 0;
                     const aid = userData.account_id || 'unknown';
                     const tokens = generateAuthTokens(uid, aid);
-                    userData.qr_token = tokens.access_token;
-                    userData.qr_refresh_token = tokens.refresh_token;
+                    userData.access_token = tokens.access_token;
+                    userData.refresh_token = tokens.refresh_token;
                 }
 
                 // Save user config
@@ -810,7 +818,6 @@ function unregisterBroadcastReceiver() {
  */
 function getAuthLoginFileMessage() {
     try {
-        const LoginTokenSaveUtil = Java.use('com.qinggan.tsp.util.LoginTokenSaveUtil');
         return LoginTokenSaveUtil.getAuthLoginFileMessage();
     } catch (e) {
         logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'getAuthLoginFileMessage failed: ' + e.message);
@@ -826,7 +833,6 @@ function getAuthLoginFileMessage() {
  */
 function saveAuthLoginData(authLoginResponseItem, isGuest) {
     try {
-        const LoginTokenSaveUtil = Java.use('com.qinggan.tsp.util.LoginTokenSaveUtil');
         const AccountInfoBean = Java.use('com.qinggan.account.AccountInfoBean');
 
         const sb = Java.use('java.lang.StringBuilder').$new();
@@ -849,10 +855,9 @@ function saveAuthLoginData(authLoginResponseItem, isGuest) {
 
 /**
  * Updates Room DB with new auth data
- * @param {Object} context - Android context
  * @param {Object} authLoginResponseItem - New AuthLoginResponseItem with updated tokens
  */
-function updateAuthDataInDB(context, authLoginResponseItem) {
+function updateAuthDataInDB(authLoginResponseItem) {
     try {
         // Check if user is logged in
         const AccountUserManager = Java.use('com.qinggan.account.AccountUserManager');
@@ -871,7 +876,6 @@ function updateAuthDataInDB(context, authLoginResponseItem) {
             }
 
             // Update current account in Room DB
-            const UserDbManager = Java.use('com.qinggan.app.common.UserDbManager');
             const currentAccount = UserDbManager.getInstance(context).getCurrentAccount();
 
             if (currentAccount) {
@@ -892,23 +896,154 @@ function updateAuthDataInDB(context, authLoginResponseItem) {
 }
 
 /**
- * Hooks RefreshTokenUtils methods to properly handle token refresh in offline mode:
- * - setTspConnect(true): forces TSP connection true (bypasses server check)
- * - autoLogin(): checks if tokens expired, generates fresh tokens if needed
- * - refreshToken(): checks if tokens expired, generates fresh tokens if needed
+ * Creates BaseBean success response object
  */
-function hookSetTspConnect() {
+function createBaseBeanSuccess() {
+    const BaseBean = Java.use('com.qinggan.tsp.models.BaseBean');
+    const bean = BaseBean.$new();
+    bean.setStatusCode('0');
+    bean.setStatusMessage('ok');
+    return bean;
+}
+
+/**
+ * Creates new user data from template with unique ID
+ * Used when password login creates a new user not in config files
+ * @param {string} phoneNumber - Phone number for the new user
+ * @param {Object} defaultUserData - Template user data (from default-user.json)
+ * @returns {Object} New user data object
+ */
+function createNewUserData(phoneNumber) {
     try {
-        // Hook setTspConnect(boolean) - always force connection true
-        RefreshTokenUtils.setTspConnect.implementation = function (isConnected) {
-            this.isTspConnect.value = true;
-            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'setTspConnect forced to true');
+        // Generate unique UID (increment from existing users)
+        const javaFile = Java.use('java.io.File');
+        const dir = javaFile.$new(USER_CONFIG_DIR);
+        let maxUid = 1001; // Start from default UID
+
+        if (dir.exists()) {
+            const files = dir.listFiles();
+            for (let i = 0; i < files.length; i++) {
+                const fileName = files[i].getName();
+                const match = fileName.match(/^local_user_(\d+)\.json$/);
+                if (match) {
+                    const userId = parseInt(match[1], 10);
+                    // Find max UID from existing users
+                    const userData = loadUserConfig('' + userId, log);
+                    if (userData && userData.user_id) {
+                        maxUid = Math.max(maxUid, userData.user_id);
+                    }
+                }
+            }
+        }
+
+        // Create new user data from template
+        const newUser = {
+            user_id: String(maxUid - 1000 + 1), // Convert UID to user ID (1001 -> 1)
+            face_id: -1,
+            sound_id: 0,
+            account_id: 'local_user_' + maxUid,
+            access_token: '',
+            refresh_token: '',
+            cookie: 'local_password_login_cookie_' + Date.now(),
+            name: 'Password User',
+            number: phoneNumber,
+            icon_path: DEFAULT_AVATAR,
+            is_owner: false,
+            settings: {
+                driving_mode: 1,
+                seat_position: {},
+                device_settings: {}
+            },
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
         };
 
-        logger.debug(DEBUG.HOOK_INSTALLED + 'RefreshTokenUtils hooks');
+        logger.info(INFO.USER_CONFIG_SAVED + 'Created new user from template, uid=' + maxUid);
+        return newUser;
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
-        logger.error(e.stack);
+        logger.error(ERROR.USER_LIST_FAILED + `createNewUserData(${phoneNumber}): ${e.message}`);
+        logger.error('Stack trace: ' + e.stack);
+        // Fallback: return minimal user data
+        return {
+            user_id: 1001,
+            number: phoneNumber,
+            name: 'Password User',
+            account_id: 'local_password_user',
+            access_token: '',
+            refresh_token: '',
+            cookie: ''
+        };
+    }
+}
+
+/**
+ * Finds user data by phone number in JSON config files
+ * Searches all user files for matching phone number
+ * @param {string} phoneNumber - Phone number to search for (e.g., "+79000000000")
+ * @returns {Object|null} User data object if found, null otherwise
+ */
+function findUserByPhone(phoneNumber) {
+    try {
+        const userDbManager = UserDbManager.getInstance(context);
+        const accounts = userDbManager.getAllUsers();
+        for (let i = 0; i < accounts.length; i++) {
+            const account = Java.cast(accounts[i], AccountInfoBean);
+            if (phoneNumber === account.getNumber()) {
+                return {
+                    user_id: account.getUserid(),
+                    account_id: account.getAccountId(),
+                    is_owner: account.isOwner(),
+                    name: account.getName(),
+                    number: account.getNumber(),
+                    icon_path: account.getIconPath(),
+                    access_token: account.getAccessToken(),
+                    refresh_token: account.getRefreshToken()
+                };
+            }
+        }
+
+        logger.debug(`User not found for phone: ${phoneNumber}`);
+        return null;
+    } catch (e) {
+        logger.error(ERROR.USER_LIST_FAILED + `findUserByPhone(${phoneNumber}): ${e.message}`);
+        logger.error('Stack trace: ' + e.stack);
+        return null;
+    }
+}
+
+/**
+ * Finds user data by UID in JSON config files
+ * Used for token refresh - we get uid from refreshToken and need to find corresponding user
+ * @param {number} uid - User ID to search for
+ * @param {Object} [customLogger] - Optional custom logger instance
+ * @returns {Object|null} User data object if found, null otherwise
+ */
+function findUserByUID(uid) {
+    try {
+        const userDbManager = UserDbManager.getInstance(context);
+        const accounts = userDbManager.getAllUsers();
+        for (let i = 0; i < accounts.length; i++) {
+            const account = Java.cast(accounts[i], AccountInfoBean);
+            if (uid === account.getUserid()) {
+                return {
+                    user_id: account.getUserid(),
+                    account_id: account.getAccountId(),
+                    is_owner: account.isOwner(),
+                    name: account.getName(),
+                    number: account.getNumber(),
+                    icon_path: account.getIconPath(),
+                    access_token: account.getAccessToken(),
+                    refresh_token: account.getRefreshToken()
+                };
+            }
+        }
+
+        logger.debug(`User not found for UID: ${uid}`);
+        return null;
+    } catch (e) {
+        logger.error(ERROR.USER_LIST_FAILED + `findUserByUID(${uid}): ${e.message}`);
+        logger.error('Stack trace: ' + e.stack);
+        return null;
     }
 }
 
@@ -951,9 +1086,9 @@ function hookAutoLogin() {
 
                     // Generate new user data object
                     const userData = {
-                        qr_uid: currentAccount.getUserid(),
-                        qr_mobile: currentAccount.getNumber(),
-                        qr_nick: currentAccount.getName(),
+                        user_id: currentAccount.getUserid(),
+                        number: currentAccount.getNumber(),
+                        name: currentAccount.getName(),
                         account_id: currentAccount.getAccountId()
                     };
 
@@ -978,9 +1113,9 @@ function hookAutoLogin() {
                 logger.error(e.stack);
             }
         };
-        logger.debug(DEBUG.HOOK_INSTALLED + 'RefreshTokenUtils hooks');
+        logger.debug(DEBUG.HOOK_INSTALLED + 'AutoLogin hooks');
     } catch (e) {
-        logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
+        logger.error(ERROR.HOOK_FAILED + 'AutoLogin: ' + e.message);
         logger.error(e.stack);
     }
 }
@@ -1024,9 +1159,9 @@ function hookRefreshToken() {
 
                     // Generate new user data object
                     const userData = {
-                        qr_uid: currentAccount.getUserid(),
-                        qr_mobile: currentAccount.getNumber(),
-                        qr_nick: currentAccount.getName(),
+                        user_id: currentAccount.getUserid(),
+                        number: currentAccount.getNumber(),
+                        name: currentAccount.getName(),
                         account_id: currentAccount.getAccountId()
                     };
 
@@ -1039,7 +1174,7 @@ function hookRefreshToken() {
                     }
 
                     // Update DB and save tokens
-                    updateAuthDataInDB(context, freshAuthItem);
+                    updateAuthDataInDB(freshAuthItem);
 
                     logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'refreshToken: tokens refreshed successfully');
                 } else {
@@ -1055,6 +1190,28 @@ function hookRefreshToken() {
         logger.debug(DEBUG.HOOK_INSTALLED + 'RefreshTokenUtils hooks');
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + 'RefreshTokenUtils: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Hooks RefreshTokenUtils methods to properly handle token refresh in offline mode:
+ * - setTspConnect(true): forces TSP connection true (bypasses server check)
+ * - autoLogin(): checks if tokens expired, generates fresh tokens if needed
+ * - refreshToken(): checks if tokens expired, generates fresh tokens if needed
+ */
+function hookSetTspConnect() {
+    try {
+        // Hook setTspConnect(boolean) - always force connection true
+        RefreshTokenUtils.setTspConnect.implementation = function (isConnected) {
+            const JavaBoolean = Java.use('java.lang.Boolean');
+            this.isTspConnect.value = JavaBoolean.$new(true);
+            logger.debug(DEBUG.REFRESH_TOKEN_UTILS + 'setTspConnect forced to true');
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'SetTspConnect hooks');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'SetTspConnect: ' + e.message);
         logger.error(e.stack);
     }
 }
@@ -1076,8 +1233,6 @@ function hookRequestCheckPassword() {
         ).implementation = function (password, loginId, callback) {
             logger.debug(DEBUG.HOOK_INSTALLED + 'LoginServiceInterfaceImpl.requestCheckPassword');
 
-            const DEFAULT_PASSWORD = '000000';
-
             if (password === DEFAULT_PASSWORD) {
                 // Success for default password
                 UICallbackUtils.callBack(callback, '0', '成功');
@@ -1096,6 +1251,966 @@ function hookRequestCheckPassword() {
     }
 }
 
+function hookVerifyTencentPassword() {
+    TspManager.verifyTencentPassword.overload(
+        'java.lang.String',
+        'java.lang.String',
+        'java.lang.String',
+        'com.qinggan.tsp.restmiddle.RestCallback'
+    ).implementation = function (vin, cookie, password, restCallback) {
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.verifyTencentPassword');
+        // callback BaseBean
+        this.verifyTencentPassword.call(this, vin, cookie, password, restCallback);
+    }
+
+    logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.verifyTencentPassword installed');
+}
+
+/**
+ * Hook for TspManager.findAllBindUserList/findH97BindUserList - returns users from JSON files
+ */
+function hookFindBindUserList() {
+    try {
+        // Hook findAllBindUserList
+        TspManager.findAllBindUserList.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceId, deviceType, restCallback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findAllBindUserList');
+
+            const RestCallback = Java.use('com.qinggan.tsp.restmiddle.RestCallback');
+            let retainedCallback = Java.retain(Java.cast(restCallback, RestCallback))
+
+            try {
+
+                const userDbManager = UserDbManager.getInstance(context);
+                const accounts = userDbManager.getAllUsers();
+
+                logger.debug(DEBUG.USER_LIST_RETURNED + 'Found ' + accounts.length + ' users');
+
+                // Create BindUserBean response
+                const BindUserBean = Java.use('com.qinggan.tsp.models.account.BindUserBean');
+                const DataBean = Java.use('com.qinggan.tsp.models.account.BindUserBean$DataBean');
+                const BindUserInfo = Java.use('com.qinggan.tsp.models.account.BindUserBean$BindUserInfo');
+
+                const data = DataBean.$new();
+                data.setCount(accounts.length.toString());
+                data.setCarOwner(false);
+
+                const bindUserInfoList = Java.use('java.util.ArrayList').$new();
+
+                for (let i = 0; i < accounts.length; i++) {
+                    const user = Java.cast(accounts[i], AccountInfoBean);
+                    const bindInfo = BindUserInfo.$new();
+
+                    bindInfo.setUserAccountId(user.getAccountId());
+                    bindInfo.setUserName(user.getName());
+                    bindInfo.setMobilePhone(user.getNumber());
+                    bindInfo.setNickname(user.getName());
+                    bindInfo.setAvatar(user.getIconPath());
+                    bindInfo.setRelationShip(user.isOwner());
+
+                    bindUserInfoList.add(bindInfo);
+                }
+
+                data.setUserInfos(bindUserInfoList);
+
+                const response = BindUserBean.$new();
+                response.setStatusCode('0');
+                response.setStatusMessage('成功');
+                response.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                scheduleOnMainThreadSafe(() => {
+                    try {
+                        retainedCallback.success(response, restResp);
+                    } finally {
+                        retainedCallback = null;
+                    }
+                }, logger);
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'findAllBindUserList: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    retainedCallback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'findAllBindUserList failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.findAllBindUserList installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'findAll: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.tencentPasswordLoginEncrypt - returns user data from JSON files
+ * If user not found by phone, creates new user from template with unique UID
+ */
+function hookTencentPasswordLoginEncrypt() {
+    try {
+        TspManager.tencentPasswordLoginEncrypt.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (vin, phone, password, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.tencentPasswordLoginEncrypt');
+            try {
+                // User data object
+                let userData = null;
+
+                // Search for user by phone number in JSON files
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Searching for user by phone: ' + phone);
+
+                userData = findUserByPhone(phone);
+
+                if (!userData) {
+                    // Create new user from template if not found
+                    logger.debug(DEBUG.HOOK_INSTALLED + 'Creating new user from template for phone: ' + phone);
+
+                    userData = createNewUserData(phone);
+                    // Save new user to config file
+                    const userId = userData.user_id;
+                    saveUserConfig(userId, userData, loger);
+                    logger.info(INFO.SETTINGS_SAVED + 'Created new user from password login: user_' + userId);
+                }
+
+                const result = TencentLoginResult.$new();
+                result.setStatusCode('0');
+                result.setStatusMessage('success');
+
+                const data = TencentDataBean.$new();
+
+                // Use existing tokens from user data, or generate new ones
+                data.setAccesstoken(userData.access_token || 'password_login_token_' + Date.now());
+                data.setRefreshtoken(userData.refresh_token || 'password_login_refresh_' + Date.now());
+                data.setCookie(userData.cookie || 'local_password_login_cookie_' + Date.now());
+
+                const userInfo = TencenUserInfoBean.$new();
+                userInfo.setUid(parseInt(userData.user_id, 10) || 1001);
+                userInfo.setMobilePhone(userData.number || phone);
+                userInfo.setAid(userData.account_id || 'local_password_user_' + userData.user_id);
+                userInfo.setNickName(userData.name || 'Password User');
+                userInfo.setUserName(userData.name || 'Password User');
+                // Set optional fields to null if not present in user data
+                userInfo.setAvatar(null);
+                userInfo.setIsQC(null);
+                userInfo.setUserSeq(null);
+
+                data.setUserInfo(userInfo);
+                result.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(result, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(result, restResp);
+
+                logger.debug(DEBUG.HOOK_INSTALLED + 'tencentPasswordLoginEncrypt returned: uid=' +
+                    (userData.user_id || 1001) + ', aid=' + userInfo.getAid());
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'tencentPasswordLoginEncrypt: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'tencentPasswordLoginEncrypt failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.tencentPasswordLoginEncrypt installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'tencentPasswordLoginEncrypt: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.syncDevice - returns success response
+ */
+function hookSyncDevice() {
+    try {
+        TspManager.syncDevice.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (softwareVersion, hardwareVersion, engineCode, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.syncDevice');
+            try {
+                const SyncDeviceResponse = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse');
+                const HeaderBean = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse$HeaderBean');
+                const BodyBean = Java.use('com.qinggan.tsp.models.gwm.SyncDeviceResponse$BodyBean');
+
+                const response = SyncDeviceResponse.$new();
+                const header = HeaderBean.$new();
+                const body = BodyBean.$new();
+
+                body.setFlag('0');
+                body.setMsg('ok');
+
+                response.setHeader(header);
+                response.setBody(body);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(response, restResp);
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'syncDevice: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'syncDevice failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.syncDevice installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'syncDevice: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.addUserDeviceSettingPreference - saves to JSON
+ */
+function hookAddUserDeviceSettingPreference() {
+    try {
+        TspManager.addUserDeviceSettingPreference.overload(
+            'java.lang.String',
+            'int',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceId, type, value, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.addUserDeviceSettingPreference');
+            try {
+                const accountId = getCurrentAccountId();
+                if (accountId == null) {
+                    callback.failure('The current user is not set');
+                    return;
+                }
+
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    userData = {};
+                }
+
+                if (!userData.settings) {
+                    userData.settings = {};
+                }
+
+                if (!userData.settings.device_settings) {
+                    userData.settings.device_settings = {};
+                }
+
+                if (!userData.settings.device_settings[deviceId]) {
+                    userData.settings.device_settings[deviceId] = {};
+                }
+                userData.settings.device_settings[deviceId][type] = value;
+
+                saveUserConfig(accountId, userData);
+                logger.info(INFO.SETTINGS_SAVED + deviceId + ' for user=' + accountId);
+
+                const baseBean = createBaseBeanSuccess();
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(baseBean, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(baseBean, restResp);
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserDeviceSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserDeviceSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.addUserDeviceSettingPreference installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'addUserDeviceSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.addUserSettingPreference - saves to JSON
+ */
+function hookAddUserSettingPreference() {
+    try {
+        TspManager.addUserSettingPreference.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceType, type, content, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.addUserSettingPreference');
+            try {
+                const accountId = getCurrentAccountId();
+                if (accountId == null) {
+                    callback.failure('The current user is not set');
+                    return;
+                }
+
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    userData = {};
+                }
+
+                if (!userData.settings) {
+                    userData.settings = {};
+                }
+
+                // Content already contains JSON string from VehicleSettingBean
+                // Save it directly to settings[type] for vehicleSettings type
+                userData.settings[type] = JSON.parse(content);
+                logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + JSON.stringify(userData.settings[type]) + ' for user=' + accountId);
+
+                saveUserConfig(accountId, userData);
+                logger.info(INFO.SETTINGS_SAVED + deviceType + ':' + type + ' for user=' + accountId);
+
+                const baseBean = createBaseBeanSuccess();
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(baseBean, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(baseBean, restResp);
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'addUserSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.addUserSettingPreference installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'addUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.getUserSettingPreference - returns from JSON
+ */
+function hookGetUserSettingPreference() {
+    try {
+        TspManager.getUserSettingPreference.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceType, type, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference');
+
+            try {
+                const accountId = getCurrentAccountId();
+                if (accountId == null) {
+                    callback.failure('The current user is not set');
+                    return;
+                }
+
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    userData = {};
+                }
+
+                const settings = userData.settings || {};
+
+                // Build UserSettingResp
+                const UserSettingResp = Java.use('com.qinggan.tsp.models.setting.UserSettingResp');
+                const Data = Java.use('com.qinggan.tsp.models.setting.UserSettingResp$Data');
+                const UserSetting = Java.use('com.qinggan.tsp.models.setting.UserSettingResp$UserSetting');
+
+                const resp = UserSettingResp.$new();
+                const data = Data.$new();
+                const userSetting = UserSetting.$new();
+
+                // Return full vehicleSettings JSON
+                if (settings[type]) {
+                    const contentString = typeof settings[type] === 'string' ? settings[type] : JSON.stringify(settings[type]);
+                    userSetting.setContent(contentString);
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + contentString.substring(0, 100) + '...' + ' for user=' + accountId);
+                } else {
+                    // Return empty object if no settings found
+                    userSetting.setContent('{}');
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (empty, returning {}) for user=' + accountId);
+                }
+
+                data.setBaseUserSettingVoList(Java.use('java.util.ArrayList').$new());
+                data.getBaseUserSettingVoList().add(userSetting);
+                resp.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(resp, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(resp, restResp);
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getUserSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getUserSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getUserSettingPreference installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'getUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.getNewUserSettingPreference - returns from JSON
+ */
+function hookGetNewUserSettingPreference() {
+    try {
+        TspManager.getNewUserSettingPreference.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (deviceType, type, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference');
+
+            try {
+                const accountId = getCurrentAccountId();
+                if (accountId == null) {
+                    callback.failure('The current user is not set');
+                    return;
+                }
+
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    userData = {};
+                }
+
+                const settings = userData.settings || {};
+
+                // Build TspNewDataCenterBean
+                const TspNewDataCenterBean = Java.use('com.qinggan.tsp.models.setting.TspNewDataCenterBean');
+                const ContentBean = Java.use('com.qinggan.tsp.models.setting.TspNewDataCenterBean$ContentBean');
+
+                const bean = TspNewDataCenterBean.$new();
+                bean.setData(Java.use('java.util.ArrayList').$new());
+
+                const contentBean = ContentBean.$new();
+                contentBean.setType(type);
+                contentBean.setDeviceType(deviceType);
+
+                // Return full vehicleSettings JSON
+                if (settings[type]) {
+                    const contentString = typeof settings[type] === 'string' ? settings[type] : JSON.stringify(settings[type]);
+                    contentBean.setContent(contentString);
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + '=' + contentString.substring(0, 100) + '...' + ' for user=' + accountId);
+                } else {
+                    // Return empty object if no settings found
+                    contentBean.setContent('{}');
+                    logger.debug(DEBUG.SETTINGS_LOADED + type + ' (empty, returning {}) for user=' + accountId);
+                }
+                contentBean.setSid(0);
+
+                bean.getData().add(contentBean);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(bean, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(bean, restResp);
+
+            } catch (e) {
+                logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getNewUserSettingPreference: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getNewUserSettingPreference failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getNewUserSettingPreference installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'getNewUserSettingPreference: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.getAccountInfo - returns from JSON
+ */
+function hookQueryAccountInfo() {
+    try {
+        TspManager.getAccountInfo.overload(
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getAccountInfo');
+
+            try {
+                const accountId = getCurrentAccountId();
+                if (accountId == null) {
+                    callback.failure('The current user is not set');
+                    return;
+                }
+
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    userData = {};
+                }
+
+                // Build AccountBean
+                const AccountBean = Java.use('com.qinggan.tsp.models.account.AccountBean');
+                const DataBean = Java.use('com.qinggan.tsp.models.account.AccountBean$DataBean');
+                const UserAccountBean = Java.use('com.qinggan.tsp.models.account.AccountBean$DataBean$UserAccountBean');
+
+                const bean = AccountBean.$new();
+                bean.setStatusCode('0');
+                bean.setStatusMessage('ok');
+
+                const data = DataBean.$new();
+
+                const userAccount = UserAccountBean.$new();
+                userAccount.setAccountId(accountId || userData.account_id || 'local_user_001');
+                userAccount.setSid(0);
+
+                data.setUserAccount(userAccount);
+                bean.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(bean, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(bean, restResp);
+
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'getAccountInfo: ' + e.message);
+                logger.error('Stack trace: ' + e.stack);
+                try {
+                    const error = RestError.$new();
+                    error.setMessage(e.message);
+                    callback.failure(error);
+                } catch (err) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getAccountInfo failure fallback: ' + err.message);
+                    logger.error('Stack trace: ' + e.stack);
+                }
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.getAccountInfo installed');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'getAccountInfo: ' + e.message);
+        logger.error('Stack trace: ' + e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.asyncRefreshTokenStartUp - bypasses server call
+ * Returns fake AuthLoginResponseItem with new JWT tokens instead of HTTP request
+ * Uses TokenParser to extract uid/aid from refreshToken and finds user in JSON files
+ */
+function hookAsyncRefreshTokenStartUp() {
+    try {
+        // Перегрузка с RestCallback
+        TspManager.asyncRefreshTokenStartUp.overload(
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (refreshToken, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.asyncRefreshTokenStartUp (bypassing server)');
+
+            try {
+                // Извлекаем uid и aid из refreshToken через общую функцию parseJWTToken
+                const tokenUserInfo = parseJWTToken(refreshToken, logger);
+
+                if (!tokenUserInfo) {
+                    logger.warn(DEBUG.HOOK_INSTALLED + 'Failed to parse token, skipping refresh');
+                    return this.asyncRefreshTokenStartUp(refreshToken, callback);
+                }
+
+                const uid = tokenUserInfo.uid;
+                const aid = tokenUserInfo.aid;
+
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Token parsed: uid=' + uid + ', aid=' + aid);
+
+                // Находим пользователя в JSON файлах по UID
+                let userData = findUserByUID(uid);
+
+                if (!userData && defaultUserData) {
+                    logger.warn(DEBUG.HOOK_INSTALLED + 'User not found in JSON files, using default user data');
+                    userData = JSON.parse(JSON.stringify(defaultUserData));
+                    // Update uid to match token
+                    userData.user_id = uid;
+                }
+
+                // Используем данные из токена если пользователь не найден в файлах
+                if (!userData) {
+                    logger.warn(DEBUG.HOOK_INSTALLED + 'No user data available, using aid directly');
+                    userData = {
+                        user_id: uid,
+                        account_id: aid, // aid already has correct format (local_user_xxx)
+                        number: '+79000000000',
+                        name: 'User'
+                    };
+                }
+
+                // Генерируем новые токены с теми же uid/aid
+                const tokens = generateAuthTokens(uid, aid);
+
+                // Создаём фейковый AuthLoginResponseItem с новыми токенами
+                // Создаём UserInfo
+                const userInfo = UserInfo.$new();
+                userInfo.setUid(uid);
+                userInfo.setMobilePhone(userData.number || '+79000000000');
+                userInfo.setNickName(userData.name || 'User');
+                userInfo.setUserName(userData.name || 'User');
+
+                // Создаём Data
+                const data = Data.$new();
+                data.setAccesstoken(tokens.access_token);
+                data.setRefreshtoken(tokens.refresh_token);
+                data.setUserInfo(userInfo);
+
+                // Создаём AuthLoginResponseItem
+                const responseItem = AuthLoginResponseItem.$new();
+                responseItem.errorCode.value = 0;
+                responseItem.errorMsg.value = 'success';
+                responseItem.httpCode.value = 200;
+                responseItem.setData(data);
+
+                // Создаём RestResponse с заголовками
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(responseItem, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                // Вызываем оригинальный callback - parseToken продолжит работать!
+                callback.success(responseItem, restResp);
+                logger.debug(DEBUG.HOOK_INSTALLED + 'asyncRefreshTokenStartUp: fake response sent with new tokens');
+
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'asyncRefreshTokenStartUp: ' + e.message);
+                logger.error(e.stack);
+                // Fallback to original
+                this.asyncRefreshTokenStartUp(refreshToken, callback);
+            }
+        };
+
+        // Перегрузка с RefreshTokenCallback (аналогично)
+        TspManager.asyncRefreshTokenStartUp.overload(
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RefreshTokenCallback'
+        ).implementation = function (refreshToken, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.asyncRefreshTokenStartUp (RefreshTokenCallback)');
+
+            try {
+                // Извлекаем uid и aid из refreshToken через общую функцию parseJWTToken
+                const tokenUserInfo = parseJWTToken(refreshToken, logger);
+
+                if (!tokenUserInfo) {
+                    logger.warn(DEBUG.HOOK_INSTALLED + 'Failed to parse token, skipping refresh');
+                    return this.asyncRefreshTokenStartUp(refreshToken, callback);
+                }
+
+                const uid = tokenUserInfo.uid;
+                const aid = tokenUserInfo.aid;
+
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Token parsed: uid=' + uid + ', aid=' + aid);
+
+                // Находим пользователя в JSON файлах по UID
+                let userData = findUserByUID(uid);
+
+                if (!userData && defaultUserData) {
+                    logger.warn(DEBUG.HOOK_INSTALLED + 'User not found in JSON files, using default user data');
+                    userData = JSON.parse(JSON.stringify(defaultUserData));
+                    // Update uid to match token
+                    userData.user_id = uid;
+                }
+
+                // Используем данные из токена если пользователь не найден в файлах
+                if (!userData) {
+                    logger.warn(DEBUG.HOOK_INSTALLED + 'No user data available, using aid directly');
+                    userData = {
+                        user_id: uid,
+                        account_id: aid, // aid already has correct format (local_user_xxx)
+                        number: '+79000000000',
+                        name: 'User'
+                    };
+                }
+
+                // Генерируем новые токены с теми же uid/aid
+                const tokens = generateAuthTokens(uid, aid);
+
+                // reuse same responseItem as above
+                const userInfo = UserInfo.$new();
+                userInfo.setUid(uid);
+                userInfo.setMobilePhone(userData.number || '+79000000000');
+                userInfo.setNickName(userData.name || 'User');
+                userInfo.setUserName(userData.name || 'User');
+
+                const data = Data.$new();
+                data.setAccesstoken(tokens.access_token);
+                data.setRefreshtoken(tokens.refresh_token);
+                data.setUserInfo(userInfo);
+
+                const responseItem = AuthLoginResponseItem.$new();
+                responseItem.errorCode.value = 0;
+                responseItem.errorMsg.value = 'success';
+                responseItem.httpCode.value = 200;
+                responseItem.setData(data);
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(responseItem, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(responseItem, restResp);
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'asyncRefreshTokenStartUp RefreshTokenCallback: ' + e.message);
+                this.asyncRefreshTokenStartUp(refreshToken, callback);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.asyncRefreshTokenStartUp');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'asyncRefreshTokenStartUp: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.saveFacePrintTencent - saves face ID to user JSON file
+ * Emulates server registration of face print for offline mode
+ */
+function hookSaveFacePrint() {
+    try {
+        TspManager.saveFacePrintTencent.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (facePrintId, vin, cookie, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.saveFacePrintTencent: ' + facePrintId);
+
+            try {
+                // Extract accountId from facePrintId (format: "local_user_001FACEID" -> "local_user_001")
+                const accountId = facePrintId.substring(0, facePrintId.length - 6);
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Extracted accountId: ' + accountId);
+
+                // Load user data from JSON file
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    logger.error(ERROR.SETTINGS_LOAD_FAILED + 'User not found for face registration: ' + accountId);
+
+                    // Return error
+                    const error = RestError.$new();
+                    error.setMessage('User not found');
+                    callback.failure(error);
+                    return;
+                }
+
+                // Generate fake face ID (using timestamp as unique identifier)
+                const fakeFaceId = Date.now();
+                userData.face_id = fakeFaceId;
+
+                // Save updated user data back to JSON file
+                saveUserConfig(accountId, userData, logger);
+                logger.info(INFO.FACE_ID_SAVED + accountId + ' with face_id=' + fakeFaceId);
+                logger.debug(DEBUG.FACE_PRINT_REGISTERED + accountId);
+
+                // Create mock BaseBean success response
+                const BaseBean = Java.use('com.qinggan.tsp.models.common.BaseBean');
+                const response = BaseBean.$new();
+                response.statusCode.value = '0';
+                response.statusMessage.value = 'success';
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(response, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(response, restResp);
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'saveFacePrintTencent: ' + e.message);
+                logger.error(e.stack);
+
+                const error = RestError.$new();
+                error.setMessage(e.message);
+                callback.failure(error);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.saveFacePrintTencent');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'saveFacePrintTencent: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
+/**
+ * Hook for TspManager.eigenvalueLoginWithTencentFaceId - returns user data from JSON file
+ * Emulates server face authentication for offline mode
+ */
+function hookEigenvalueLoginWithTencentFaceId() {
+    try {
+        TspManager.eigenvalueLoginWithTencentFaceId.overload(
+            'java.lang.String',
+            'java.lang.String',
+            'com.qinggan.tsp.restmiddle.RestCallback'
+        ).implementation = function (faceId, vin, callback) {
+            logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.eigenvalueLoginWithTencentFaceId: ' + faceId);
+
+            try {
+                // Extract accountId from faceId (format: "local_user_001FACEID" -> "local_user_001")
+                const accountId = faceId.substring(0, faceId.length - 6);
+                logger.debug(DEBUG.HOOK_INSTALLED + 'Extracted accountId from faceId: ' + accountId);
+
+                // Load user data from JSON file
+                let userData = loadUserConfig(accountId);
+
+                if (!userData) {
+                    logger.error(ERROR.FACE_LOGIN_FAILED + 'User not found: ' + accountId);
+
+                    const error = RestError.$new();
+                    error.setMessage('User not found');
+                    callback.failure(error);
+                    return;
+                }
+
+                // Check if face ID is registered
+                if (userData.face_id === -1 || userData.face_id === null || userData.face_id === undefined) {
+                    logger.error(ERROR.FACE_LOGIN_FAILED + 'Face ID not registered for user: ' + accountId);
+
+                    const error = RestError.$new();
+                    error.setMessage('Face ID not registered');
+                    callback.failure(error);
+                    return;
+                }
+
+                logger.debug(DEBUG.FACE_LOGIN_SUCCESS + accountId);
+
+                // Generate fresh JWT tokens for this user
+                const uid = userData.user_id || 1001;
+                const aid = userData.account_id || accountId;
+                const tokens = generateAuthTokens(uid, aid);
+
+                // Create TencentLoginResult with user data
+                const result = TencentLoginResult.$new();
+                result.statusCode.value = '0';
+                result.statusMessage.value = 'success';
+
+                const data = TencentDataBean.$new();
+                data.accesstoken.value = tokens.access_token;
+                data.refreshtoken.value = tokens.refresh_token;
+                data.cookie.value = userData.cookie || '';
+
+                // Create UserInfo
+                const userInfo = TencenUserInfoBean.$new();
+                userInfo.uid.value = uid;
+                userInfo.mobilePhone.value = userData.number || '+79000000000';
+                userInfo.nickName.value = userData.name || 'User';
+                userInfo.userName.value = userData.name || 'User';
+                userInfo.avatar.value = userData.icon_path || DEFAULT_AVATAR;
+
+                data.userInfo.value = userInfo;
+
+                const HeadersBuilder = Java.use('okhttp3.Headers$Builder');
+                const headersBuilder = HeadersBuilder.$new();
+                const mockHeaders = headersBuilder.build();
+                const mockResponse = Response.success(result, mockHeaders);
+                const restResp = RestResponse.$new(mockResponse);
+
+                callback.success(result, restResp);
+            } catch (e) {
+                logger.error(ERROR.HOOK_FAILED + 'eigenvalueLoginWithTencentFaceId: ' + e.message);
+                logger.error(e.stack);
+
+                const error = RestError.$new();
+                error.setMessage(e.message);
+                callback.failure(error);
+            }
+        };
+
+        logger.debug(DEBUG.HOOK_INSTALLED + 'TspManager.eigenvalueLoginWithTencentFaceId');
+    } catch (e) {
+        logger.error(ERROR.HOOK_FAILED + 'eigenvalueLoginWithTencentFaceId: ' + e.message);
+        logger.error(e.stack);
+    }
+}
+
 function init() {
     Response = Java.use('retrofit2.Response');
     RestResponse = Java.use('com.qinggan.tsp.restmiddle.RestResponse');
@@ -1107,10 +2222,22 @@ function init() {
     AfterLoginUtil = Java.use('com.qinggan.app.remote.utils.biz.AfterLoginUtil');
     RefreshTokenUtils = Java.use('com.qinggan.app.remote.utils.biz.RefreshTokenUtils');
     LoginService = Java.use('com.qinggan.app.login.LoginService');
+    LoginTokenSaveUtil = Java.use('com.qinggan.tsp.util.LoginTokenSaveUtil');
+    TencentLoginResult = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult');
+    TencentDataBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean');
+    TencenUserInfoBean = Java.use('com.qinggan.tsp.models.vcm.TencentLoginResult$DataBean$UserInfoBean');
+    AuthLoginResponseItem = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem');
+    UserInfo = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$UserInfo');
+    Data = Java.use('com.qinggan.tsp.models.auth.AuthLoginResponseItem$Data');
+    BufferedReader = Java.use('java.io.BufferedReader');
+    FileReader = Java.use('java.io.FileReader');
 
     context = getAndroidContext(logger);
     // Initialize default user first
     initializeDefaultUser();
+
+    const refreshTokenUtils = RefreshTokenUtils.getInstance(context);
+    refreshTokenUtils.setTspConnect(true);
 }
 
 /**
@@ -1122,12 +2249,26 @@ function main() {
     init();
 
     // Hook RefreshTokenUtils to force offline mode (bypass server checks)
-    hookSetTspConnect();
     //hookAutoLogin();
     //hookRefreshToken();
+    hookSetTspConnect();
     hookRequestCheckPassword();
     // Register Broadcast Receiver for user management commands
     registerBroadcastReceiver();
+
+    hookVerifyTencentPassword();
+
+    hookFindBindUserList();
+    hookTencentPasswordLoginEncrypt();
+    hookSyncDevice();
+    hookAddUserDeviceSettingPreference();
+    hookAddUserSettingPreference();
+    hookGetUserSettingPreference();
+    hookGetNewUserSettingPreference();
+    hookQueryAccountInfo();
+    hookAsyncRefreshTokenStartUp();
+    hookSaveFacePrint();
+    hookEigenvalueLoginWithTencentFaceId();
 
     logger.info(INFO.STARTED);
 }

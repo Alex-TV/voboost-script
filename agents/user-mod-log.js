@@ -13,6 +13,9 @@ export const INFO = {
     USER_CREATED_FROM_FILE: 'User created from file:',
     USER_TOKEN_REFRESHED: 'User token refreshed:',
     USER_UPDATED_IN_DB: 'User updated in Room DB:',
+    SETTINGS_SAVED: 'Settings saved for user:',
+    USER_CONFIG_SAVED: 'User config saved to:',
+    FACE_ID_SAVED: 'Face ID saved for user:',
 };
 
 export const DEBUG = {
@@ -40,6 +43,11 @@ export const DEBUG = {
     REFRESH_TOKEN_UTILS: 'RefreshTokenUtils hook installed',
     CURRENT_ACCOUNT: 'Current account: ',
     AUTH_LOGIN_DATA_NOT_FOUND: 'Auth login data not found for token update',
+    SETTINGS_LOADED: 'Settings loaded for user:',
+    ACCOUNT_ID_FROM_FILE: 'Account ID from file: ',
+    ACCOUNT_ID_NOT_FOUND: 'Account ID not found in file',
+    FACE_PRINT_REGISTERED: 'Face print registered for user:',
+    FACE_LOGIN_SUCCESS: 'Face login success for user:',
 };
 
 export const ERROR = {
@@ -60,4 +68,6 @@ export const ERROR = {
     DEFAULT_USER_LOAD_FAILED: 'Failed to load default user:',
     CONTEXT_GET_FAILED: 'Failed to get context:',
     ROOM_DB_UPDATE_FAILED: 'Failed to update user in Room DB:',
+    SETTINGS_LOAD_FAILED: 'Failed to load settings:',
+    FACE_LOGIN_FAILED: 'Face login failed:',
 };
