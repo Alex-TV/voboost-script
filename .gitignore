@@ -1,3 +1,6 @@
 .vscode
 build
 node_modules
+Login-release-signed
+TSPService-release
+VehicleSetting-release-signed
