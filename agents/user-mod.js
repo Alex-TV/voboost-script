@@ -16,6 +16,7 @@ import { Logger } from '../lib/logger.js';
 import { INFO, DEBUG, ERROR } from './user-mod-log.js';
 import { runAgent, getAndroidContext, registerClassSafe } from '../lib/utils.js';
 import { installLocalServer, getLocalStore } from '../lib/okhttp-local-server.js';
+import { installLoginGates } from '../lib/login-gates.js';
 import {
     createUser,
     deleteUser,
@@ -204,6 +205,9 @@ function main() {
 
     installLocalServer();
     logger.info(INFO.SERVER_READY);
+
+    // Readiness gates (TSP connect, network checks, cookie); not authentication
+    installLoginGates(context);
 
     store = getLocalStore();
     if (!store) {
