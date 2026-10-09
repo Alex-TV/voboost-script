@@ -107,3 +107,20 @@ adb shell ls -lZ /private/configs
 adb shell getprop com.qinggan.user_started
 ```
 Also: does `/private` survive a firmware update; is `InitManager.init` successful offline.
+
+## Status (2026-10-09)
+
+Done (branch user-mod, tested only as unit tests, not on the car):
+- lib/local-server-* + lib/local-store + lib/local-users + lib/okhttp-local-server: the server library.
+- agents/datacenter-sync-mod (UserSettingTracking): install server, force DataCenterTSP connected, kick pull.
+- agents/seat-memory-guard-mod (VehicleAir): block seat-memory wipe on empty sync.
+- agents/vehicle-setting-mod: rewritten to the local server + force mTspConnect.
+- Install folder D:\Instals\Car\Voyah\MM_fs\Scrips\voboost: voboost.bin inject lines added, installer push lines added,
+  built agents copied to scripts/, voboost_backup.bat / voboost_restore.bat for /private/configs/voboost/local-server.db.
+
+Not done:
+- agents/user-mod (Login): user management broadcasts, password-less switch, cookie seed, network-gate off,
+  face/voice slot + owner persistence Room<->store. The pieces it needs (token issue, password/guest login routes,
+  slots, phones) are in the library already. Left for a separate pass.
+- Setting process: its one write-only TSP call (camera privacy) is non-fatal offline; no agent yet.
+- Verify on the car: vehicle type 134, mTspConnect true, DataCenter pull/push, seat memory kept across login.
