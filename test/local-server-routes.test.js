@@ -218,3 +218,50 @@ test('form-urlencoded bodies are parsed', (t) => {
     );
     t.is(res.body.data.userInfo.aid, 'local_user_001');
 });
+
+test('tencent password login finds user by phone, ignores password', (t) => {
+    const res = call(setup(), 'POST', '/base/user/pwdLoginWithTencent', {
+        body: {
+            deviceType: 'hu',
+            deviceId: 'VIN',
+            phone: '+79000000002',
+            encryptPassword: 'anything',
+        },
+    });
+    t.is(res.body.statusCode, '0');
+    t.is(res.body.data.userInfo.aid, 'local_user_002');
+    t.is(res.body.data.cookie, LOCAL_COOKIE);
+});
+
+test('password login for unknown phone fails', (t) => {
+    const res = call(setup(), 'POST', '/base/user/pwdLoginWithTencent', {
+        body: { phone: '+70000000000' },
+    });
+    t.is(res.body.statusCode, '1');
+});
+
+test('userLogin form: guest gets uid 0 tokens, user by phone', (t) => {
+    const store = setup();
+    const guest = handleRequest(
+        {
+            method: 'POST',
+            path: '/auth/userLogin',
+            headers: {},
+            body: 'loginId=guest&password=123456&loginType=1',
+        },
+        store
+    );
+    t.is(decodeToken(guest.body.data['access-token']).uid, 0);
+    t.is(decodeToken(guest.body.data['access-token']).aid, 'guest');
+    const user = handleRequest(
+        {
+            method: 'POST',
+            path: '/auth/userLogin',
+            headers: {},
+            body: 'loginId=%2B79000000001&password=x&loginType=1',
+        },
+        store
+    );
+    t.is(decodeToken(user.body.data['refresh-token']).aid, 'local_user_001');
+    t.is(user.body.data.cookie, undefined);
+});
