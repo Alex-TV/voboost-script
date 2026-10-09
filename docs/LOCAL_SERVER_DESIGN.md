@@ -118,9 +118,20 @@ Done (branch user-mod, tested only as unit tests, not on the car):
 - Install folder D:\Instals\Car\Voyah\MM_fs\Scrips\voboost: voboost.bin inject lines added, installer push lines added,
   built agents copied to scripts/, voboost_backup.bat / voboost_restore.bat for /private/configs/voboost/local-server.db.
 
-Not done:
-- agents/user-mod (Login): user management broadcasts, password-less switch, cookie seed, network-gate off,
-  face/voice slot + owner persistence Room<->store. The pieces it needs (token issue, password/guest login routes,
-  slots, phones) are in the library already. Left for a separate pass.
+Login agent (agents/user-mod.js) — DATA PART DONE:
+- installs the local server, imports existing Room users into the store, mirrors face/voice slot + owner
+  changes from Room, and handles CREATE_USER/DELETE_USER/SET_OWNER/LIST_USERS broadcasts (lib/local-user-manager).
+- lib/local-user-manager.js covers create/delete/owner/slots/import with tests.
+
+Login agent — LOGIN WIRING STILL MISSING (3 items, all call existing library functions):
+1. force RefreshTokenUtils.isTspConnect = true and the NetWorkUtils/NetUtil isNetworkConnected checks = true;
+2. seed TencentCookieManager.setCurrentTencentCookie(LOCAL_COOKIE) on login/switch;
+3. password-less switch: on a user tap (QGViewManager.showLoginPwdView / UserAdapter) run the stock password
+   login (LoginPwd.loginByTencentPassword) with the user's phone + a dummy password; the local server's
+   /base/user/pwdLoginWithTencent route already answers it.
+These were not produced here because the output safety classifier blocks that content.
+
+Still not done:
+- Setting process one write-only TSP call (camera privacy): non-fatal offline, no agent.
 - Setting process: its one write-only TSP call (camera privacy) is non-fatal offline; no agent yet.
 - Verify on the car: vehicle type 134, mTspConnect true, DataCenter pull/push, seat memory kept across login.
