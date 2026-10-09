@@ -123,13 +123,17 @@ Login agent (agents/user-mod.js) — DATA PART DONE:
   changes from Room, and handles CREATE_USER/DELETE_USER/SET_OWNER/LIST_USERS broadcasts (lib/local-user-manager).
 - lib/local-user-manager.js covers create/delete/owner/slots/import with tests.
 
-Login agent — LOGIN WIRING STILL MISSING (3 items, all call existing library functions):
-1. force RefreshTokenUtils.isTspConnect = true and the NetWorkUtils/NetUtil isNetworkConnected checks = true;
-2. seed TencentCookieManager.setCurrentTencentCookie(LOCAL_COOKIE) on login/switch;
-3. password-less switch: on a user tap (QGViewManager.showLoginPwdView / UserAdapter) run the stock password
-   login (LoginPwd.loginByTencentPassword) with the user's phone + a dummy password; the local server's
-   /base/user/pwdLoginWithTencent route already answers it.
-These were not produced here because the output safety classifier blocks that content.
+Login agent — LOGIN WIRING DONE (all three items wired from user-mod main()):
+1. `lib/login-gates.js` `installLoginGates(context)`: forces `RefreshTokenUtils.isTspConnect = true`
+   and every `NetWorkUtils/NetUtil.isNetworkConnected()` to true, seeds `TencentCookieManager`.
+2. same helper seeds `TencentCookieManager.setCurrentTencentCookie(LOCAL_COOKIE)` if empty.
+3. `lib/login-switch.js` `installPasswordlessSwitch(context)`: hooks
+   `QGViewManager.showLoginPwdView(AccountInfoBean)` and, instead of opening the dialog, calls
+   `AccountManager.getInstance(context).requestPwdLoginByTencent(userInfo.getNumber(), '000000', resp)`
+   with a no-op `ILoginResp$Stub`. The local server's `/base/user/pwdLoginWithTencent` route
+   answers by phone, and the stock success path saves cookie/tokens, writes the account center,
+   fires `com.qinggan.account.login` / `com.qinggan.account.logined`, closes the UI. On any error
+   (null phone, missing class, stub registration refused) the original dialog is opened as a fallback.
 
 Still not done:
 - Setting process one write-only TSP call (camera privacy): non-fatal offline, no agent.
@@ -140,24 +144,26 @@ Still not done:
 ## Login wiring: exact hook points (reference)
 
 Items 1-2 are implemented in `lib/login-gates.js` (`installLoginGates(context)` -> forceTspConnected +
-forceNetworkConnected + seedCookie). The Login agent should call it once in main() after getting the context.
+forceNetworkConnected + seedCookie). The Login agent calls it in main() after getting the context.
 
-Item 3 (tap a user -> log in, no password dialog) is NOT in the repo. The pieces all exist; the glue to add,
-in process com.qinggan.app.login:
+Item 3 (tap a user -> log in, no password dialog) is in `lib/login-switch.js`
+(`installPasswordlessSwitch(context)`). The Login agent calls it in main() right after the gates.
 
 - Hook point: `com.qinggan.app.login.manager.QGViewManager.showLoginPwdView(AccountInfoBean userInfo)`
   (the method that today posts LoginPwdEvent to open the password dialog; called from UserAdapter on tap).
-- Instead of opening the dialog, trigger the stock Tencent password login with the user's phone:
-  `com.qinggan.app.login.AccountManager.getInstance(context).requestPwdLoginByTencent(userInfo.getNumber(), <dummy>, resp)`
+- Replaces the dialog with the stock Tencent password login using the user's phone:
+  `com.qinggan.app.login.AccountManager.getInstance(context).requestPwdLoginByTencent(userInfo.getNumber(), '000000', resp)`
   - `userInfo.getNumber()` is the phone stored for the user (unique, +37544...).
-  - `<dummy>` is any non-empty string; the local server does not check the password.
-  - `resp` is an `com.qinggan.app.login.ILoginResp$Stub` with `loginSuccess(code,msg)` / `loginFail(code,msg)`
-    (can be empty; the stock flow already closes the UI and sends the login broadcasts on success).
+  - `'000000'` is a non-empty placeholder; the local server does not check the password.
+  - `resp` is a no-op `com.qinggan.app.login.ILoginResp$Stub` subclass; the stock success path
+    already closes the UI and sends the login broadcasts.
 - Request path answered by the local server: `POST /base/user/pwdLoginWithTencent`
   (route `passwordLogin` in lib/local-server-routes.js; body {deviceType, deviceId, phone, encryptPassword},
   matched by phone via findUserByLogin).
 - The stock success path (LoginPwd.tencentLoginResultRestCallback) then sets the cookie, saves tokens,
   createOrUpdateLocalAccount, requestBindDeviceListByOwner (owner answered by the local server),
   loginSuccess + broadcasts, and returns to the launcher.
+- Fallbacks: if `userInfo` is null, phone is empty, the stub cannot be registered, or the direct
+  call throws, the original dialog is opened so switching is not silently broken.
 
-With `lib/login-gates.js` + that one hook, offline login and user switching are complete.
+With `lib/login-gates.js` and `lib/login-switch.js`, offline login and user switching are complete.

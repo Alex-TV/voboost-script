@@ -17,6 +17,7 @@ import { INFO, DEBUG, ERROR } from './user-mod-log.js';
 import { runAgent, getAndroidContext, registerClassSafe } from '../lib/utils.js';
 import { installLocalServer, getLocalStore } from '../lib/okhttp-local-server.js';
 import { installLoginGates } from '../lib/login-gates.js';
+import { installPasswordlessSwitch } from '../lib/login-switch.js';
 import {
     createUser,
     deleteUser,
@@ -208,6 +209,9 @@ function main() {
 
     // Readiness gates (TSP connect, network checks, cookie); not authentication
     installLoginGates(context);
+    // Account tap: run the stock Tencent password login with a dummy password
+    // (local server answers /base/user/pwdLoginWithTencent by phone)
+    installPasswordlessSwitch(context);
 
     store = getLocalStore();
     if (!store) {
