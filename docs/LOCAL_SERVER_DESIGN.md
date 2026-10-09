@@ -135,3 +135,29 @@ Still not done:
 - Setting process one write-only TSP call (camera privacy): non-fatal offline, no agent.
 - Setting process: its one write-only TSP call (camera privacy) is non-fatal offline; no agent yet.
 - Verify on the car: vehicle type 134, mTspConnect true, DataCenter pull/push, seat memory kept across login.
+
+
+## Login wiring: exact hook points (reference)
+
+Items 1-2 are implemented in `lib/login-gates.js` (`installLoginGates(context)` -> forceTspConnected +
+forceNetworkConnected + seedCookie). The Login agent should call it once in main() after getting the context.
+
+Item 3 (tap a user -> log in, no password dialog) is NOT in the repo. The pieces all exist; the glue to add,
+in process com.qinggan.app.login:
+
+- Hook point: `com.qinggan.app.login.manager.QGViewManager.showLoginPwdView(AccountInfoBean userInfo)`
+  (the method that today posts LoginPwdEvent to open the password dialog; called from UserAdapter on tap).
+- Instead of opening the dialog, trigger the stock Tencent password login with the user's phone:
+  `com.qinggan.app.login.AccountManager.getInstance(context).requestPwdLoginByTencent(userInfo.getNumber(), <dummy>, resp)`
+  - `userInfo.getNumber()` is the phone stored for the user (unique, +37544...).
+  - `<dummy>` is any non-empty string; the local server does not check the password.
+  - `resp` is an `com.qinggan.app.login.ILoginResp$Stub` with `loginSuccess(code,msg)` / `loginFail(code,msg)`
+    (can be empty; the stock flow already closes the UI and sends the login broadcasts on success).
+- Request path answered by the local server: `POST /base/user/pwdLoginWithTencent`
+  (route `passwordLogin` in lib/local-server-routes.js; body {deviceType, deviceId, phone, encryptPassword},
+  matched by phone via findUserByLogin).
+- The stock success path (LoginPwd.tencentLoginResultRestCallback) then sets the cookie, saves tokens,
+  createOrUpdateLocalAccount, requestBindDeviceListByOwner (owner answered by the local server),
+  loginSuccess + broadcasts, and returns to the launcher.
+
+With `lib/login-gates.js` + that one hook, offline login and user switching are complete.
