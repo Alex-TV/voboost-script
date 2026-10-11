@@ -6,6 +6,8 @@ export const INFO = {
 
 export const DEBUG = {
     SCREEN_LIFT: 'Screen lift state changed:',
+    ORIGINAL_FAILED: 'Original onDisplayChanged failed:',
+    FALLBACK: 'Screen lift change found by the fallback check:',
 };
 
 export const ERROR = {

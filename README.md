@@ -78,8 +78,10 @@ npm run lint     # Fix all JS/MJS files with ESLint + Prettier
 - **app-viewport-mod-agent.js** - Scales and positions apps on the head unit screens; on the cluster displays (`Cluster-*`) the app gets the whole display
   unless the app config has `"cluster": {"bounds": [left, top, right, bottom], "scale": 1.0, "dpi": 160}`
   (the config is reread on every display change, so it can be tuned without a reboot). Settings are applied again
-  when the app moves to another display and when the head unit screen is lowered or raised; the letterbox of the
-  app is removed on a display change (its touch interceptors stay on the old display). Details:
+  when the app moves to another display (the firmware part of `ActivityRecord.onDisplayChanged` throws on moves;
+  the exception is swallowed and the settings applied anyway) and when the head unit screen is lowered or raised
+  (broadcast `action.qg.layout.changed`, a 10 s check backs up missed events); the letterbox of the app is removed
+  on a display change (its touch interceptors stay on the old display). Details:
   voboost-cluster-media `docs/CLUSTER.md`
 - **forced-ev-mod-agent.js** - Forces EV mode
 - **keyboard-lock-en-mod-agent.js** - Locks keyboard to English layout

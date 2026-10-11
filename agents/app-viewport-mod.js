@@ -29,7 +29,12 @@ const PADDING_VALUES = {
 };
 
 const SCREEN_LIFT_PROPERTY = 'persist.qg.canbus.bcm_screenAutoLiftFdb';
-const CHECK_INTERVAL_MS = 1000;
+
+// Sent by the head unit (ScreenLiftUtils.notifyScreenLift) when the screen is lowered or raised
+const SCREEN_LIFT_ACTION = 'action.qg.layout.changed';
+
+// Moves and screen lift changes come as events; this check only backs up a missed one (remove after real use)
+const FALLBACK_CHECK_MS = 10000;
 
 // Virtual displays of the instrument cluster: apps there keep the whole display unless "cluster" is configured
 const CLUSTER_DISPLAY_PREFIX = 'Cluster-';
@@ -187,6 +192,10 @@ function applyAppSettings(activityRecord, displayContent) {
     }
 }
 
+// On task moves between displays the firmware part of the original method (focus to the stack behind) throws:
+// IllegalStateException "Failed to find a stack behind" (move to a cluster display) or NullPointerException in
+// moveFocusableActivityToTop (move back). The exception is swallowed as the agent always did, and the settings
+// are applied anyway. First attach: right here; moves of tracked activities: right after the move
 function onDisplayChangedHook() {
     ActivityRecord.onDisplayChanged.overload(
         'com.android.server.wm.DisplayContent'
@@ -194,8 +203,16 @@ function onDisplayChangedHook() {
         try {
             // Вызов оригинального метода
             this.onDisplayChanged.call(this, displayContent);
+        } catch (e) {
+            logger.debug(`${DEBUG.ORIGINAL_FAILED} ${e.message}`);
+        }
 
-            applyAppSettings(this, displayContent);
+        try {
+            if (trackedRecords.has(this.hashCode())) {
+                scheduleReapply();
+            } else {
+                applyAppSettings(this, displayContent);
+            }
         } catch (e) {
             logger.error(`${ERROR.HOOK} ${e.message}`);
             logger.error(e.stack);
@@ -213,42 +230,96 @@ function removeLetterbox(activityRecord) {
     setFieldValue(activityRecord, 'mLetterbox', null);
 }
 
-// onDisplayChanged is not hooked on task moves between displays (the call is inlined by the JIT, only the first
-// attach goes through the hook), and the screen lift state may change after the app was placed (wake up with
-// the screen lowered): check the tracked activities and apply the settings again
-function checkTrackedRecords() {
+// Applies the settings again to tracked activities moved to another display (all of them on a screen lift).
+// Called with the window manager lock held or takes it
+function reapplyTracked(screenLiftChanged) {
+    for (const [key, tracked] of trackedRecords) {
+        const activityRecord = tracked.activityRecord;
+        const displayContent = activityRecord.getDisplayContent();
+        if (getFieldValue(activityRecord, 'finishing') || displayContent === null) {
+            trackedRecords.delete(key);
+            continue;
+        }
+
+        const displayId = displayContent.getDisplayId();
+        if (!needsReapply(tracked.displayId, displayId, screenLiftChanged)) {
+            continue;
+        }
+
+        const lock = activityRecord.mAtmService.value.mGlobalLock.value;
+        Java.synchronized(lock, () => {
+            if (displayId !== tracked.displayId) {
+                removeLetterbox(activityRecord);
+            }
+            applyAppSettings(activityRecord, displayContent);
+            // Not called by the system here: report the new configuration and lay the window out again
+            activityRecord.ensureActivityConfiguration(0, true);
+            activityRecord.mWmService.value.mWindowPlacerLocked.value.requestTraversal();
+        });
+    }
+}
+
+function onScreenLift(screenLift) {
+    if (screenLift === lastScreenLift) return;
+    lastScreenLift = screenLift;
+    logger.debug(`${DEBUG.SCREEN_LIFT} ${screenLift}`);
+    reapplyTracked(true);
+}
+
+// One move changes the display of the task and all its activities: one check after the move
+function scheduleReapply() {
+    if (reapplyPending) return;
+    reapplyPending = true;
+    setTimeout(reapplyMoved, 0);
+}
+
+let reapplyPending = false;
+
+function reapplyMoved() {
+    reapplyPending = false;
+    Java.perform(() => {
+        try {
+            reapplyTracked(false);
+        } catch (e) {
+            logger.error(`${ERROR.CHECK} ${e.message}`);
+            logger.error(e.stack);
+        }
+    });
+}
+
+function registerScreenLiftReceiver() {
+    const BroadcastReceiver = Java.use('android.content.BroadcastReceiver');
+    const IntentFilter = Java.use('android.content.IntentFilter');
+    const ScreenLiftReceiver = Java.registerClass({
+        name: 'ru.voboost.viewport.ScreenLiftReceiver',
+        superClass: BroadcastReceiver,
+        methods: {
+            onReceive(context, intent) {
+                try {
+                    const type = intent.getIntExtra('type', -1);
+                    onScreenLift(type > 0 ? String(type) : getScreenLiftState());
+                } catch (e) {
+                    logger.error(`${ERROR.CHECK} ${e.message}`);
+                    logger.error(e.stack);
+                }
+            },
+        },
+    });
+    const context = Java.use('android.app.ActivityThread')
+        .currentActivityThread()
+        .getSystemContext();
+    context.registerReceiver(ScreenLiftReceiver.$new(), IntentFilter.$new(SCREEN_LIFT_ACTION));
+}
+
+function fallbackCheck() {
     Java.perform(() => {
         try {
             const screenLift = getScreenLiftState();
-            const screenLiftChanged = screenLift !== lastScreenLift;
-            if (screenLiftChanged) {
-                lastScreenLift = screenLift;
-                logger.debug(`${DEBUG.SCREEN_LIFT} ${screenLift}`);
-            }
-
-            for (const [key, tracked] of trackedRecords) {
-                const activityRecord = tracked.activityRecord;
-                const displayContent = activityRecord.getDisplayContent();
-                if (getFieldValue(activityRecord, 'finishing') || displayContent === null) {
-                    trackedRecords.delete(key);
-                    continue;
-                }
-
-                const displayId = displayContent.getDisplayId();
-                if (!needsReapply(tracked.displayId, displayId, screenLiftChanged)) {
-                    continue;
-                }
-
-                const lock = activityRecord.mAtmService.value.mGlobalLock.value;
-                Java.synchronized(lock, () => {
-                    if (displayId !== tracked.displayId) {
-                        removeLetterbox(activityRecord);
-                    }
-                    applyAppSettings(activityRecord, displayContent);
-                    // Not called by the system here: report the new configuration and lay the window out again
-                    activityRecord.ensureActivityConfiguration(0, true);
-                    activityRecord.mWmService.value.mWindowPlacerLocked.value.requestTraversal();
-                });
+            if (screenLift !== lastScreenLift) {
+                logger.debug(`${DEBUG.FALLBACK} ${screenLift}`);
+                onScreenLift(screenLift);
+            } else {
+                reapplyTracked(false);
             }
         } catch (e) {
             logger.error(`${ERROR.CHECK} ${e.message}`);
@@ -286,7 +357,8 @@ function main() {
     onDisplayChangedHook();
 
     lastScreenLift = getScreenLiftState();
-    setInterval(checkTrackedRecords, CHECK_INTERVAL_MS);
+    registerScreenLiftReceiver();
+    setInterval(fallbackCheck, FALLBACK_CHECK_MS);
 
     logger.info(INFO.STARTED);
 }
