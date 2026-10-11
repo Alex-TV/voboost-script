@@ -4,10 +4,13 @@ export const INFO = {
     APPLIED_SETTINGS: 'Applied settings to',
 };
 
-export const DEBUG = {};
+export const DEBUG = {
+    SCREEN_LIFT: 'Screen lift state changed:',
+};
 
 export const ERROR = {
     APPLYING_SETTINGS: 'Error applying settings:',
     HOOK: 'Error in hook:',
     CONFIG_NOT_AVAILABLE: 'Viewport config not available',
+    CHECK: 'Error re-applying settings:',
 };

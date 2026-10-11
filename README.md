@@ -75,7 +75,12 @@ npm run lint     # Fix all JS/MJS files with ESLint + Prettier
 - **adas-activation-mod-agent.js** - Controls ADAS activation
 - **app-launcher-mod-agent.js** - Adds third-party apps to main launcher and navbar
 - **app-multi-display-agent.js** - Allows moving apps between screens
-- **app-viewport-mod-agent.js** - Scales and positions apps
+- **app-viewport-mod-agent.js** - Scales and positions apps on the head unit screens; on the cluster displays (`Cluster-*`) the app gets the whole display
+  unless the app config has `"cluster": {"bounds": [left, top, right, bottom], "scale": 1.0, "dpi": 160}`
+  (the config is reread on every display change, so it can be tuned without a reboot). Settings are applied again
+  when the app moves to another display and when the head unit screen is lowered or raised; the letterbox of the
+  app is removed on a display change (its touch interceptors stay on the old display). Details:
+  voboost-cluster-media `docs/CLUSTER.md`
 - **forced-ev-mod-agent.js** - Forces EV mode
 - **keyboard-lock-en-mod-agent.js** - Locks keyboard to English layout
 - **keyboard-ru-mod-agent.js** - Adds Russian keyboard support

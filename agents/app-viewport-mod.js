@@ -15,6 +15,7 @@ const logger = new Logger('app-viewport-mod');
 let SystemProperties = null;
 let Rect = null;
 let ActivityRecord = null;
+let Configuration = null;
 let Locale = null;
 
 let config = null;
@@ -27,9 +28,100 @@ const PADDING_VALUES = {
     none: 0,
 };
 
+const SCREEN_LIFT_PROPERTY = 'persist.qg.canbus.bcm_screenAutoLiftFdb';
+const CHECK_INTERVAL_MS = 1000;
+
+// Virtual displays of the instrument cluster: apps there keep the whole display unless "cluster" is configured
+const CLUSTER_DISPLAY_PREFIX = 'Cluster-';
+
+// Configuration.DENSITY_DPI_UNDEFINED: density of the display
+const DENSITY_DPI_UNDEFINED = 0;
+const ORIENTATION_LANDSCAPE = 2;
+
+// Activities of configured apps by hash code: { activityRecord, displayId } of the last applied settings.
+// Re-applied when they move to another display or the screen is lowered or raised
+const trackedRecords = new Map();
+let lastScreenLift = null;
+
 // 3. Функция получения текущего состояния экрана
 function getScreenLiftState() {
-    return SystemProperties.get('persist.qg.canbus.bcm_screenAutoLiftFdb') || '2';
+    return SystemProperties.get(SCREEN_LIFT_PROPERTY) || '2';
+}
+
+/**
+ * Screen type of a display for the app config.
+ * @param {number} displayId - Display id
+ * @param {string} displayName - Display name
+ * @returns {string} 'main', 'second' or 'cluster'
+ */
+export function getScreenType(displayId, displayName) {
+    if (displayId === 0) return 'main';
+    if (displayName && displayName.startsWith(CLUSTER_DISPLAY_PREFIX)) return 'cluster';
+    return 'second';
+}
+
+/**
+ * App bounds on the head unit screen.
+ * @param {string[]} padding - Paddings from the app config ('left', 'up')
+ * @param {string} screenLift - Screen lift state: '1' lowered, '2' raised
+ * @returns {number[]} left, top, right, bottom
+ */
+export function getAppBounds(padding, screenLift) {
+    const left = padding.includes('left') ? PADDING_VALUES.left : PADDING_VALUES.none;
+    const top = padding.includes('up') ? PADDING_VALUES.up : PADDING_VALUES.none;
+    let bottom = 1080;
+
+    // Корректировка высоты в зависимости от состояния экрана
+    if (screenLift === '1') {
+        bottom = 530; // Экран опущен
+    } else if (screenLift === '2') {
+        bottom = 720; // Экран поднят
+    }
+
+    return [left, top, 1920, bottom];
+}
+
+/**
+ * Whether the settings of a tracked activity must be applied again.
+ * @param {number} appliedDisplayId - Display of the last applied settings
+ * @param {number} displayId - Current display of the activity
+ * @param {boolean} screenLiftChanged - Screen lowered or raised since the last check
+ * @returns {boolean} True to apply again
+ */
+export function needsReapply(appliedDisplayId, displayId, screenLiftChanged) {
+    return screenLiftChanged || appliedDisplayId !== displayId;
+}
+
+/**
+ * Viewport of the app on a cluster display from its optional "cluster" config:
+ * { "bounds": [left, top, right, bottom], "scale": 1.0, "dpi": 160 }.
+ * Without bounds the app gets the whole display at scale 1.
+ * @param {object} appConfig - App config
+ * @returns {{bounds: number[]|null, scale: number, dpi: number}} Viewport
+ */
+export function getClusterViewport(appConfig) {
+    const cluster = appConfig.cluster || {};
+    const bounds =
+        Array.isArray(cluster.bounds) && cluster.bounds.length === 4 ? cluster.bounds : null;
+    return {
+        bounds,
+        scale: bounds && cluster.scale ? cluster.scale : 1.0,
+        dpi: cluster.dpi || DENSITY_DPI_UNDEFINED,
+    };
+}
+
+/**
+ * Viewport of the app on a head unit screen.
+ * @param {object} appConfig - App config
+ * @param {string} screenLift - Screen lift state
+ * @returns {{bounds: number[], scale: number, dpi: number}} Viewport
+ */
+export function getScreenViewport(appConfig, screenLift) {
+    return {
+        bounds: getAppBounds(appConfig.padding, screenLift),
+        scale: appConfig.scale,
+        dpi: appConfig.dpi || DENSITY_DPI_UNDEFINED,
+    };
 }
 
 function createLocale(languageConfig) {
@@ -38,52 +130,55 @@ function createLocale(languageConfig) {
     return Locale.$new('en', 'US');
 }
 
+// Bounds and scale are read by ActivityRecord.getBounds() and the window scale. DPI, orientation and locale go
+// to the requested override configuration: the resolved one is rebuilt from the display on every change
+function applyViewport(activityRecord, viewport) {
+    const bounds = viewport.bounds ? Rect.$new(...viewport.bounds) : null;
+    setFieldValue(activityRecord, 'mSizeCompatBounds', bounds);
+    setFieldValue(activityRecord, 'mSizeCompatScale', viewport.scale);
+
+    const override = Configuration.$new();
+    override.setTo(activityRecord.getRequestedOverrideConfiguration());
+    setFieldValue(override, 'densityDpi', viewport.dpi);
+    setFieldValue(override, 'orientation', ORIENTATION_LANDSCAPE); // Landscape всегда
+    override.setLocale(currentLocale);
+    activityRecord.onRequestedOverrideConfigurationChanged(override);
+}
+
 // 4. Основная функция применения настроек к приложению
-function applyAppSettings(activityRecord, displayId) {
+function applyAppSettings(activityRecord, displayContent) {
     try {
         const packageName = getFieldValue(activityRecord, 'packageName');
-        const currentDisplay = displayId === 0 ? 'main' : 'second';
-        const screenLift = getScreenLiftState();
+
+        // Reread: the viewport can be tuned on the car without restarting system_server
+        config = loadConfig(APP_VIEWPORT_CONFIG_PATH, logger) || config;
 
         // Поиск настроек для приложения
         const appConfig = config.apps.find((app) => app.package === packageName);
         if (!appConfig) return; // Пропускаем приложения не из конфига
 
+        const displayId = displayContent.getDisplayId();
+        const displayName = displayContent.getDisplayInfo().name.value;
+        const currentDisplay = getScreenType(displayId, displayName);
+
+        const key = activityRecord.hashCode();
+        const tracked = trackedRecords.get(key);
+        if (tracked) {
+            tracked.displayId = displayId;
+        } else {
+            trackedRecords.set(key, { activityRecord: Java.retain(activityRecord), displayId });
+        }
+
+        if (currentDisplay === 'cluster') {
+            applyViewport(activityRecord, getClusterViewport(appConfig));
+            logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${displayName}`);
+            return;
+        }
+
         // Проверка разрешенных экранов
         if (!appConfig.screen.includes(currentDisplay)) return;
 
-        // Вычисление границ с учетом состояния экрана
-        let left = 0,
-            top = 0,
-            right = 1920,
-            bottom = 1080;
-
-        // Применение отступов из конфига
-        if (appConfig.padding.includes('left')) left = PADDING_VALUES.left;
-        if (appConfig.padding.includes('up')) top = PADDING_VALUES.up;
-
-        // Корректировка высоты в зависимости от состояния экрана
-        if (screenLift === '1') {
-            bottom = 530; // Экран опущен
-        } else if (screenLift === '2') {
-            bottom = 720; // Экран поднят
-        }
-
-        // Создание и применение новых границ
-        const newBounds = Rect.$new(left, top, right, bottom);
-        setFieldValue(activityRecord, 'mSizeCompatBounds', newBounds);
-
-        // Применение масштаба
-        setFieldValue(activityRecord, 'mSizeCompatScale', appConfig.scale);
-
-        // Применение DPI и ориентации
-        const configAR = activityRecord.getConfiguration();
-        setFieldValue(configAR, 'densityDpi', appConfig.dpi);
-        setFieldValue(configAR, 'orientation', 2); // Landscape всегда
-        setFieldValue(configAR, 'locale', currentLocale);
-        configAR.locale.value = currentLocale;
-        configAR.setLocale(currentLocale);
-        activityRecord.onConfigurationChanged(configAR);
+        applyViewport(activityRecord, getScreenViewport(appConfig, getScreenLiftState()));
 
         logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${currentDisplay}`);
     } catch (e) {
@@ -100,8 +195,7 @@ function onDisplayChangedHook() {
             // Вызов оригинального метода
             this.onDisplayChanged.call(this, displayContent);
 
-            const displayId = displayContent.getDisplayId();
-            applyAppSettings(this, displayId);
+            applyAppSettings(this, displayContent);
         } catch (e) {
             logger.error(`${ERROR.HOOK} ${e.message}`);
             logger.error(e.stack);
@@ -109,10 +203,65 @@ function onDisplayChangedHook() {
     };
 }
 
+// The letterbox around bounds smaller than the display registers its touch interceptors on the display of its
+// creation and is kept on display changes: after a move to the cluster it eats touches of the head unit screen
+// (launcher side panel). Removed like ActivityRecord does it on removal; the system creates it again on layout
+function removeLetterbox(activityRecord) {
+    const letterbox = getFieldValue(activityRecord, 'mLetterbox');
+    if (letterbox === null || letterbox === undefined) return;
+    letterbox.destroy();
+    setFieldValue(activityRecord, 'mLetterbox', null);
+}
+
+// onDisplayChanged is not hooked on task moves between displays (the call is inlined by the JIT, only the first
+// attach goes through the hook), and the screen lift state may change after the app was placed (wake up with
+// the screen lowered): check the tracked activities and apply the settings again
+function checkTrackedRecords() {
+    Java.perform(() => {
+        try {
+            const screenLift = getScreenLiftState();
+            const screenLiftChanged = screenLift !== lastScreenLift;
+            if (screenLiftChanged) {
+                lastScreenLift = screenLift;
+                logger.debug(`${DEBUG.SCREEN_LIFT} ${screenLift}`);
+            }
+
+            for (const [key, tracked] of trackedRecords) {
+                const activityRecord = tracked.activityRecord;
+                const displayContent = activityRecord.getDisplayContent();
+                if (getFieldValue(activityRecord, 'finishing') || displayContent === null) {
+                    trackedRecords.delete(key);
+                    continue;
+                }
+
+                const displayId = displayContent.getDisplayId();
+                if (!needsReapply(tracked.displayId, displayId, screenLiftChanged)) {
+                    continue;
+                }
+
+                const lock = activityRecord.mAtmService.value.mGlobalLock.value;
+                Java.synchronized(lock, () => {
+                    if (displayId !== tracked.displayId) {
+                        removeLetterbox(activityRecord);
+                    }
+                    applyAppSettings(activityRecord, displayContent);
+                    // Not called by the system here: report the new configuration and lay the window out again
+                    activityRecord.ensureActivityConfiguration(0, true);
+                    activityRecord.mWmService.value.mWindowPlacerLocked.value.requestTraversal();
+                });
+            }
+        } catch (e) {
+            logger.error(`${ERROR.CHECK} ${e.message}`);
+            logger.error(e.stack);
+        }
+    });
+}
+
 function init() {
     SystemProperties = Java.use('android.os.SystemProperties');
     Rect = Java.use('android.graphics.Rect');
     ActivityRecord = Java.use('com.android.server.wm.ActivityRecord');
+    Configuration = Java.use('android.content.res.Configuration');
     Locale = Java.use('java.util.Locale');
 }
 
@@ -135,6 +284,9 @@ function main() {
     currentLocale = createLocale(languageConfig);
 
     onDisplayChangedHook();
+
+    lastScreenLift = getScreenLiftState();
+    setInterval(checkTrackedRecords, CHECK_INTERVAL_MS);
 
     logger.info(INFO.STARTED);
 }
