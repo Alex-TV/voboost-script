@@ -2,6 +2,7 @@ export const INFO = {
     STARTING: 'Agent starting',
     STARTED: 'Agent started',
     APPLIED_SETTINGS: 'Applied settings to',
+    RECEIVER_REGISTERED: 'Screen lift receiver registered',
 };
 
 export const DEBUG = {
@@ -14,5 +15,6 @@ export const ERROR = {
     APPLYING_SETTINGS: 'Error applying settings:',
     HOOK: 'Error in hook:',
     CONFIG_NOT_AVAILABLE: 'Viewport config not available',
+    RECEIVER: 'Screen lift receiver not usable, left to the fallback check:',
     CHECK: 'Error re-applying settings:',
 };

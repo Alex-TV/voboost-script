@@ -32,6 +32,7 @@ const SCREEN_LIFT_PROPERTY = 'persist.qg.canbus.bcm_screenAutoLiftFdb';
 
 // Sent by the head unit (ScreenLiftUtils.notifyScreenLift) when the screen is lowered or raised
 const SCREEN_LIFT_ACTION = 'action.qg.layout.changed';
+const SCREEN_LIFT_TEST_ACTION = 'ru.voboost.viewport.TEST';
 
 // Moves and screen lift changes come as events; this check only backs up a missed one (remove after real use)
 const FALLBACK_CHECK_MS = 10000;
@@ -287,28 +288,47 @@ function reapplyMoved() {
     });
 }
 
+// The receiver runs on the system_server main thread: a missing onReceive (AbstractMethodError) kills the whole
+// system. Frida needs the signature of a superclass method, and the receiver is registered only after a test call
+// went through it; otherwise the screen lift is left to the fallback check
 function registerScreenLiftReceiver() {
     const BroadcastReceiver = Java.use('android.content.BroadcastReceiver');
     const IntentFilter = Java.use('android.content.IntentFilter');
+    const Intent = Java.use('android.content.Intent');
     const ScreenLiftReceiver = Java.registerClass({
         name: 'ru.voboost.viewport.ScreenLiftReceiver',
         superClass: BroadcastReceiver,
         methods: {
-            onReceive(context, intent) {
-                try {
-                    const type = intent.getIntExtra('type', -1);
-                    onScreenLift(type > 0 ? String(type) : getScreenLiftState());
-                } catch (e) {
-                    logger.error(`${ERROR.CHECK} ${e.message}`);
-                    logger.error(e.stack);
-                }
-            },
+            onReceive: [
+                {
+                    returnType: 'void',
+                    argumentTypes: ['android.content.Context', 'android.content.Intent'],
+                    implementation(context, intent) {
+                        try {
+                            if (intent.getAction() !== SCREEN_LIFT_ACTION) return;
+                            const type = intent.getIntExtra('type', -1);
+                            onScreenLift(type > 0 ? String(type) : getScreenLiftState());
+                        } catch (e) {
+                            logger.error(`${ERROR.CHECK} ${e.message}`);
+                            logger.error(e.stack);
+                        }
+                    },
+                },
+            ],
         },
     });
     const context = Java.use('android.app.ActivityThread')
         .currentActivityThread()
         .getSystemContext();
-    context.registerReceiver(ScreenLiftReceiver.$new(), IntentFilter.$new(SCREEN_LIFT_ACTION));
+    const receiver = ScreenLiftReceiver.$new();
+    try {
+        receiver.onReceive(context, Intent.$new(SCREEN_LIFT_TEST_ACTION));
+    } catch (e) {
+        logger.error(`${ERROR.RECEIVER} ${e.message}`);
+        return;
+    }
+    context.registerReceiver(receiver, IntentFilter.$new(SCREEN_LIFT_ACTION));
+    logger.info(INFO.RECEIVER_REGISTERED);
 }
 
 function fallbackCheck() {
