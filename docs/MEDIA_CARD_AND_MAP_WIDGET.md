@@ -25,7 +25,7 @@ Notes:
 - Java `long` values from frida must go through `Number()` before passing to an `int` overload
   ("expected an integer").
 
-## 2. Map widget card (idea, not started)
+## 2. Map widget card (option 4 done, checked on the car)
 
 The right card on the home screen is the Baidu map widget (`com.baidu.widgetmap.MapWidgetManager`,
 layout `widget_map_main.xml`, ids `large_bd_navi` / `surfaceview` / `widget_mask_layout`).
@@ -128,6 +128,44 @@ later, for own card content, and then it only reports events and never moves the
      or on the cluster -> leave it; tap -> `moveAppToMain`;
    - reuse `ScreenNaviService` (windows of all displays), `AppTasks`, `NaviDisplayController`.
 3. Check: opening Yandex Maps from the main screen while its task is in the card (single task, see 2.0.1).
+
+### 2.0.4 Implementation (checked on the car 2026-10-23)
+
+voboost-script `agents/map-widget-mod.js` (process `com.qinggan.app.launcher`), only while the Baidu map service is
+not connected (`isServiceInit` false; otherwise the stock code owns the card):
+- `MapWidgetManager.initView` hook adds an own `SurfaceHolder.Callback` to every new card `SurfaceView`; on start
+  the agent attaches to the existing card. First surface: `createVirtualDisplay("widget", w, h, 160, surface, 11)`,
+  later surfaces: `setSurface` (and `resize` if the size changed), `setSurface(null)` when the surface is destroyed.
+- Mask: `widget_mask_layout` is hidden while cluster media reports the app on the display, shown otherwise;
+  `showDefaultMask` hook keeps it hidden over the stock loading / error tips.
+- Tap (`lambda$initView$6$MapWidgetManager`): explicit broadcast `ru.voboost.clustermedia.MAP_WIDGET_TAP` to
+  `ru.voboost.clustermedia/.cluster.MapWidgetReceiver` (`sendBroadcastAsUser`, current user) instead of opening Baidu.
+- State: receiver for `ru.voboost.clustermedia.MAP_WIDGET_STATE` (extra `active`), registered for all users
+  (cluster media runs in the current user, the launcher as system).
+
+voboost-cluster-media, config `navi.widget_app` (empty: off):
+- `WidgetDisplayController` (pure logic): display "widget" exists, app running (`AppTasks`), no window on any
+  display (`ScreenNaviService.displayOf`), not owned by the cluster navigation -> move to the card once; seen on
+  another display -> may move again; tap -> main screen.
+- `ClusterMediaBridge`: display listener finds "widget", checks on window changes (0.5 s debounce), 3 s after a move,
+  10 s fallback; sends the state to the launcher on change and for every new display.
+
+Behaviour checked on the car (Yandex Maps):
+
+| Navigation app | Result |
+|---|---|
+| minimized (HOME) on the main or passenger screen | moved to the card, live map, placeholder hidden |
+| tap on the card | opened on the main screen, placeholder back |
+| opened from its launcher icon while in the card | opened on the main screen (item 3 is not a problem) |
+| open on the passenger screen | left there |
+| cluster opens a navigation window while it is in the card | moved to the cluster, back to the card on close |
+
+Also confirmed: windows of the "widget" display are seen by the accessibility service, `registerReceiverAsUser` and
+`sendBroadcastAsUser` work from the agent. `Log.i` of cluster media does not reach logcat on this firmware: the
+state is visible in the agent log (`Navigation app on the widget display: ...`) and in `dumpsys activity activities`.
+
+Injection: `inject "com.qinggan.app.launcher" "map-widget-mod.js" &` in the head unit `voboost.bin`.
+Possible later: tap returns the app to the screen it was minimized on (now always the main one); own placeholder.
 
 ### 2.1 Option 2 on top of voboost-cluster-media
 

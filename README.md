@@ -87,6 +87,9 @@ npm run lint     # Fix all JS/MJS files with ESLint + Prettier
 - **keyboard-lock-en-mod-agent.js** - Locks keyboard to English layout
 - **keyboard-ru-mod-agent.js** - Adds Russian keyboard support
 - **low-speed-sound-mod-agent.js** - Controls low speed sound
+- **map-widget-mod-agent.js** - Creates the "widget" virtual display on the launcher map card without Baidu Navi,
+  so voboost-cluster-media can put the minimized navigation app there; card tap goes to voboost-cluster-media.
+  Details: `docs/MEDIA_CARD_AND_MAP_WIDGET.md`
 - **media-source-mod-agent.js** - Modifies media sources
 - **media-window-mod-agent.js** - Controls media window behavior
 - **navbar-launcher-mod-agent.js** - Controls left navbar on main and multimedia screens
