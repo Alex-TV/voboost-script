@@ -86,6 +86,9 @@ npm run lint     # Fix all JS/MJS files with ESLint + Prettier
   of the app on every display: Yandex Maps does not handle `smallestScreenSize` and is relaunched on moves between
   the head unit (sw720dp), the cluster and the map card (sw576dp) otherwise. Details:
   voboost-cluster-media `docs/CLUSTER.md`
+- **dock-mod-agent.js** - Helper of voboost-dock in `com.qinggan.systemui`: reports the climate panel
+  (`ru.voboost.dock.CLIMATE_PANEL`) and force-stops apps of `apps-config.json` on `ru.voboost.dock.CLOSE_APP`.
+  Details: voboost-dock `README.md`
 - **forced-ev-mod-agent.js** - Forces EV mode
 - **keyboard-lock-en-mod-agent.js** - Locks keyboard to English layout
 - **keyboard-ru-mod-agent.js** - Adds Russian keyboard support

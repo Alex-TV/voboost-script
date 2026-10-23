@@ -178,6 +178,9 @@ Move speed (measured with `logcat -b events`, the process stays alive on all mov
   The starting window could be skipped by a system_server hook (`ActivityRecord.addStartingWindow`), the card would be
   black instead; left as is.
 - Cluster media checks right away on window changes (the 0.5 s debounce is removed): pause -> move 1.19 s -> 0.52 s.
+- An app taken off the card without a card tap (voboost-dock, the launcher icon) is not always seen on the main
+  screen by the window check. Cluster media then also moves it again when all its activities are stopped: on the
+  card it stays visible, so a stopped app is not there.
 - Scrolling the home screen with the live map in the card is a little jerky: the card surface is not recreated while
   scrolling, it is the render load of the map on the second display.
 Possible later: tap returns the app to the screen it was minimized on (now always the main one); own placeholder.
