@@ -6,12 +6,10 @@ export const INFO = {
 };
 
 export const DEBUG = {
-    CLIMATE: 'Climate panel visible:',
     CLOSE_REFUSED: 'Close refused, not a configured app:',
 };
 
 export const ERROR = {
-    CLIMATE: 'Climate panel hook error:',
     RECEIVER: 'Dock command receiver not usable:',
     CLOSE: 'Close error:',
 };
