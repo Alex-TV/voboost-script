@@ -81,7 +81,10 @@ npm run lint     # Fix all JS/MJS files with ESLint + Prettier
   when the app moves to another display (the firmware part of `ActivityRecord.onDisplayChanged` throws on moves;
   the exception is swallowed and the settings applied anyway) and when the head unit screen is lowered or raised
   (broadcast `action.qg.layout.changed`, a 10 s check backs up missed events); the letterbox of the app is removed
-  on a display change (its touch interceptors stay on the old display). Details:
+  on a display change (its touch interceptors stay on the old display). The map card display (`widget`) is kept
+  whole as well (optional `"widget": {"scale": 1.0, "dpi": 160}`). `"smallest_width": 720` fixes the smallest width
+  of the app on every display: Yandex Maps does not handle `smallestScreenSize` and is relaunched on moves between
+  the head unit (sw720dp), the cluster and the map card (sw576dp) otherwise. Details:
   voboost-cluster-media `docs/CLUSTER.md`
 - **forced-ev-mod-agent.js** - Forces EV mode
 - **keyboard-lock-en-mod-agent.js** - Locks keyboard to English layout

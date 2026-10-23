@@ -6,6 +6,7 @@ import {
     getWidgetViewport,
     getScreenViewport,
     needsReapply,
+    getSmallestWidth,
 } from '../agents/app-viewport-mod.js';
 
 const yandex = {
@@ -92,4 +93,9 @@ test('widget viewport is the whole display', (t) => {
         scale: 1.3,
         dpi: 160,
     });
+});
+
+test('smallest width is fixed only when configured', (t) => {
+    t.is(getSmallestWidth({ package: 'ru.yandex.yandexmaps' }), 0);
+    t.is(getSmallestWidth({ smallest_width: 720 }), 720);
 });

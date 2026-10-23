@@ -165,6 +165,21 @@ Also confirmed: windows of the "widget" display are seen by the accessibility se
 state is visible in the agent log (`Navigation app on the widget display: ...`) and in `dumpsys activity activities`.
 
 Injection: `inject "com.qinggan.app.launcher" "map-widget-mod.js" &` in the head unit `voboost.bin`.
+
+Move speed (measured with `logcat -b events`, the process stays alive on all moves):
+- Yandex Maps does not handle `smallestScreenSize` (`configChanges` of `MapActivity` is `0x17a0`) and has `sw600dp` /
+  `sw720dp` resources: on every move between the head unit (sw720dp), the cluster and the card (sw576dp) the activity
+  was destroyed and created again (`wm_relaunch_resume_activity`). A different card dpi does not help: the smallest
+  width is computed from the display at the move. Fixed by `app-viewport-mod` `"smallest_width": 720`: the override
+  configuration keeps the smallest width on every display, no relaunch since; the map looks the same.
+- HOME stops the app about 0.3 s after the pause, before any window event can move it: on the card it restarts its
+  map renderer, and the system shows its starting window (the app theme background with the icon) because the task
+  snapshot of the main screen does not fit the card. The card -> main screen move has neither: the app is resumed.
+  The starting window could be skipped by a system_server hook (`ActivityRecord.addStartingWindow`), the card would be
+  black instead; left as is.
+- Cluster media checks right away on window changes (the 0.5 s debounce is removed): pause -> move 1.19 s -> 0.52 s.
+- Scrolling the home screen with the live map in the card is a little jerky: the card surface is not recreated while
+  scrolling, it is the render load of the map on the second display.
 Possible later: tap returns the app to the screen it was minimized on (now always the main one); own placeholder.
 
 ### 2.1 Option 2 on top of voboost-cluster-media

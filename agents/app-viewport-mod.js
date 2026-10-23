@@ -47,6 +47,9 @@ const WIDGET_DISPLAY_NAME = 'widget';
 const DENSITY_DPI_UNDEFINED = 0;
 const ORIENTATION_LANDSCAPE = 2;
 
+// Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED: smallest width of the display
+const SMALLEST_WIDTH_UNDEFINED = 0;
+
 // Activities of configured apps by hash code: { activityRecord, displayId } of the last applied settings.
 // Re-applied when they move to another display or the screen is lowered or raised
 const trackedRecords = new Map();
@@ -149,6 +152,18 @@ export function getScreenViewport(appConfig, screenLift) {
     };
 }
 
+/**
+ * Smallest width of the app on every display from its optional "smallest_width" config (dp).
+ * Apps that do not handle smallestScreenSize changes (Yandex Maps) are relaunched on moves between displays
+ * whose smallest widths are on the two sides of a resource threshold (sw600dp, sw720dp): one fixed value
+ * keeps the activity alive.
+ * @param {object} appConfig - App config
+ * @returns {number} Smallest width in dp, 0 for the one of the display
+ */
+export function getSmallestWidth(appConfig) {
+    return appConfig.smallest_width || SMALLEST_WIDTH_UNDEFINED;
+}
+
 function createLocale(languageConfig) {
     if (languageConfig.language === 'RU') return Locale.$new('ru', 'RU');
     if (languageConfig.language === 'EU') return Locale.$new('en', 'US');
@@ -157,7 +172,7 @@ function createLocale(languageConfig) {
 
 // Bounds and scale are read by ActivityRecord.getBounds() and the window scale. DPI, orientation and locale go
 // to the requested override configuration: the resolved one is rebuilt from the display on every change
-function applyViewport(activityRecord, viewport) {
+function applyViewport(activityRecord, viewport, appConfig) {
     const bounds = viewport.bounds ? Rect.$new(...viewport.bounds) : null;
     setFieldValue(activityRecord, 'mSizeCompatBounds', bounds);
     setFieldValue(activityRecord, 'mSizeCompatScale', viewport.scale);
@@ -166,6 +181,7 @@ function applyViewport(activityRecord, viewport) {
     override.setTo(activityRecord.getRequestedOverrideConfiguration());
     setFieldValue(override, 'densityDpi', viewport.dpi);
     setFieldValue(override, 'orientation', ORIENTATION_LANDSCAPE); // Landscape всегда
+    setFieldValue(override, 'smallestScreenWidthDp', getSmallestWidth(appConfig));
     override.setLocale(currentLocale);
     activityRecord.onRequestedOverrideConfigurationChanged(override);
 }
@@ -195,13 +211,13 @@ function applyAppSettings(activityRecord, displayContent) {
         }
 
         if (currentDisplay === 'cluster') {
-            applyViewport(activityRecord, getClusterViewport(appConfig));
+            applyViewport(activityRecord, getClusterViewport(appConfig), appConfig);
             logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${displayName}`);
             return;
         }
 
         if (currentDisplay === 'widget') {
-            applyViewport(activityRecord, getWidgetViewport(appConfig));
+            applyViewport(activityRecord, getWidgetViewport(appConfig), appConfig);
             logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${displayName}`);
             return;
         }
@@ -209,7 +225,11 @@ function applyAppSettings(activityRecord, displayContent) {
         // Проверка разрешенных экранов
         if (!appConfig.screen.includes(currentDisplay)) return;
 
-        applyViewport(activityRecord, getScreenViewport(appConfig, getScreenLiftState()));
+        applyViewport(
+            activityRecord,
+            getScreenViewport(appConfig, getScreenLiftState()),
+            appConfig
+        );
 
         logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${currentDisplay}`);
     } catch (e) {
