@@ -3,6 +3,7 @@ import {
     getScreenType,
     getAppBounds,
     getClusterViewport,
+    getWidgetViewport,
     getScreenViewport,
     needsReapply,
 } from '../agents/app-viewport-mod.js';
@@ -74,4 +75,21 @@ test('settings are applied again after a display change or a screen lift', (t) =
     t.false(needsReapply(0, 0, false));
     t.true(needsReapply(0, 6, false));
     t.true(needsReapply(0, 0, true));
+});
+
+test('map card display is the widget screen', (t) => {
+    t.is(getScreenType(7, 'widget'), 'widget');
+});
+
+test('widget viewport is the whole display', (t) => {
+    t.deepEqual(getWidgetViewport({ package: 'ru.yandex.yandexmaps' }), {
+        bounds: null,
+        scale: 1.0,
+        dpi: 0,
+    });
+    t.deepEqual(getWidgetViewport({ widget: { scale: 1.3, dpi: 160 } }), {
+        bounds: null,
+        scale: 1.3,
+        dpi: 160,
+    });
 });

@@ -40,6 +40,9 @@ const FALLBACK_CHECK_MS = 10000;
 // Virtual displays of the instrument cluster: apps there keep the whole display unless "cluster" is configured
 const CLUSTER_DISPLAY_PREFIX = 'Cluster-';
 
+// Virtual display of the launcher map card: apps there keep the whole display unless "widget" is configured
+const WIDGET_DISPLAY_NAME = 'widget';
+
 // Configuration.DENSITY_DPI_UNDEFINED: density of the display
 const DENSITY_DPI_UNDEFINED = 0;
 const ORIENTATION_LANDSCAPE = 2;
@@ -58,11 +61,12 @@ function getScreenLiftState() {
  * Screen type of a display for the app config.
  * @param {number} displayId - Display id
  * @param {string} displayName - Display name
- * @returns {string} 'main', 'second' or 'cluster'
+ * @returns {string} 'main', 'second', 'cluster' or 'widget'
  */
 export function getScreenType(displayId, displayName) {
     if (displayId === 0) return 'main';
     if (displayName && displayName.startsWith(CLUSTER_DISPLAY_PREFIX)) return 'cluster';
+    if (displayName === WIDGET_DISPLAY_NAME) return 'widget';
     return 'second';
 }
 
@@ -122,6 +126,21 @@ export function getClusterViewport(appConfig) {
  * @param {string} screenLift - Screen lift state
  * @returns {{bounds: number[], scale: number, dpi: number}} Viewport
  */
+/**
+ * Viewport of the app on the map card display from its optional "widget" config:
+ * { "scale": 1.0, "dpi": 160 }. The app always gets the whole display.
+ * @param {object} appConfig - App config
+ * @returns {{bounds: null, scale: number, dpi: number}} Viewport
+ */
+export function getWidgetViewport(appConfig) {
+    const widget = appConfig.widget || {};
+    return {
+        bounds: null,
+        scale: widget.scale || 1.0,
+        dpi: widget.dpi || DENSITY_DPI_UNDEFINED,
+    };
+}
+
 export function getScreenViewport(appConfig, screenLift) {
     return {
         bounds: getAppBounds(appConfig.padding, screenLift),
@@ -177,6 +196,12 @@ function applyAppSettings(activityRecord, displayContent) {
 
         if (currentDisplay === 'cluster') {
             applyViewport(activityRecord, getClusterViewport(appConfig));
+            logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${displayName}`);
+            return;
+        }
+
+        if (currentDisplay === 'widget') {
+            applyViewport(activityRecord, getWidgetViewport(appConfig));
             logger.info(`${INFO.APPLIED_SETTINGS} ${packageName} on ${displayName}`);
             return;
         }
