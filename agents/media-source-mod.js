@@ -185,7 +185,7 @@ function changeTabIcon() {
                 );
 
                 const mediaEnum = Java.cast(mediaBeanInter.getMediaEnum(), MediaEnum);
-                const mediaEnumName = mediaEnum.toString();
+                const mediaEnumName = mediaEnum.name();
 
                 if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
 
@@ -213,7 +213,7 @@ function bindViewHook() {
             const mediaBeanInter = Java.cast(getFieldValue(this, 'mediaBean'), MediaBeanInter);
 
             const mediaEnum = Java.cast(mediaBeanInter.getMediaEnum(), MediaEnum);
-            const mediaEnumName = mediaEnum.toString();
+            const mediaEnumName = mediaEnum.name();
 
             if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
 
@@ -234,7 +234,7 @@ function bindViewHook() {
 }
 
 function applyCardTitle(view, mediaEnum) {
-    const mediaEnumName = mediaEnum.toString();
+    const mediaEnumName = mediaEnum.name();
 
     if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
 
@@ -290,7 +290,7 @@ function openMediaPageHook() {
 
     BigMediaView97cV2.openMediaPage.implementation = function () {
         const curMediaEnum = getFieldValue(this, 'mediaInfoHelper').getCurMediaEnum();
-        const mediaEnumName = curMediaEnum.toString();
+        const mediaEnumName = curMediaEnum.name();
 
         if (!Object.prototype.hasOwnProperty.call(config.media, mediaEnumName)) {
             this.openMediaPage.call(this);
@@ -326,7 +326,7 @@ function getStartIntentHook() {
     const MediaJumpUtils = Java.use('com.qinggan.media.helper.app.MediaJumpUtils');
 
     MediaJumpUtils.getStartIntent.implementation = function (mediaEnum) {
-        const mediaEnumName = mediaEnum.toString();
+        const mediaEnumName = mediaEnum.name();
 
         if (!Object.prototype.hasOwnProperty.call(config.media, mediaEnumName)) {
             return this.getStartIntent.call(this, mediaEnum);
@@ -368,7 +368,7 @@ function isMediaFocusHook() {
                 .call(this, mediaEnum, audioPolicyInfo);
         }
         try {
-            const mediaName = mediaEnum.toString();
+            const mediaName = mediaEnum.name();
 
             for (let service of mediaServices) {
                 if (!service.enable) continue;
@@ -491,6 +491,7 @@ function init() {
     MediaTabHolder = Java.use(
         'com.pateo.voyah.mediaCard.home.view.mediaTab97c.MediaTabAdapter97c$MediaTabHolder'
     );
+    // Media sources are looked up by name(): toString() prints all the fields since firmware 7.3.1
     MediaEnum = Java.use('com.qinggan.media.helper.MediaEnum');
     BigMediaView97cV2 = Java.use('com.pateo.voyah.mediaCard.home.h97cV2.BigMediaView97cV2');
 
