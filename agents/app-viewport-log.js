@@ -3,6 +3,7 @@ export const INFO = {
     STARTED: 'Agent started',
     APPLIED_SETTINGS: 'Applied settings to',
     RECEIVER_REGISTERED: 'Screen lift receiver registered',
+    PORTRAIT_UNLOCKED: 'Portrait letterbox removed for',
 };
 
 export const DEBUG = {

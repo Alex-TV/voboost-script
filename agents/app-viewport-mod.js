@@ -266,6 +266,34 @@ function onDisplayChangedHook() {
     };
 }
 
+// Apps that request portrait (VPN clients) get the task narrowed to the portrait aspect of the display that can not
+// rotate: 720 * 720 / 1920 = 270 px in the middle. Configured apps keep the whole display, their viewport does the rest
+function computeFullscreenBoundsHook() {
+    const Task = Java.use('com.android.server.wm.Task');
+    Task.computeFullscreenBounds.implementation = function (
+        outBounds,
+        refActivity,
+        parentBounds,
+        parentOrientation
+    ) {
+        this.computeFullscreenBounds(outBounds, refActivity, parentBounds, parentOrientation);
+        if (outBounds.isEmpty()) return;
+
+        try {
+            const activity = refActivity || this.getTopNonFinishingActivity(false);
+            if (activity === null) return;
+            const packageName = getFieldValue(activity, 'packageName');
+            if (!config.apps.some((app) => app.package === packageName)) return;
+
+            outBounds.setEmpty();
+            logger.info(`${INFO.PORTRAIT_UNLOCKED} ${packageName}`);
+        } catch (e) {
+            logger.error(`${ERROR.HOOK} ${e.message}`);
+            logger.error(e.stack);
+        }
+    };
+}
+
 // The letterbox around bounds smaller than the display registers its touch interceptors on the display of its
 // creation and is kept on display changes: after a move to the cluster it eats touches of the head unit screen
 // (launcher side panel). Removed like ActivityRecord does it on removal; the system creates it again on layout
@@ -420,6 +448,7 @@ function main() {
     currentLocale = createLocale(languageConfig);
 
     onDisplayChangedHook();
+    computeFullscreenBoundsHook();
 
     lastScreenLift = getScreenLiftState();
     registerScreenLiftReceiver();
