@@ -43,6 +43,9 @@ let Protocol = null;
 let config = null;
 let languageConfig = null;
 
+// Real forecast days sent to the launcher, one more is added after them
+const FORECAST_DAYS = 6;
+
 /**
  * Gets the user's preferred language from configuration.
  *
@@ -187,6 +190,33 @@ function generateSunTime(date, isSunrise) {
  */
 function deepClone(obj) {
     return JSON.parse(JSON.stringify(obj));
+}
+
+/**
+ * Copy of a forecast day moved to the next date: the forecast has no data that far.
+ *
+ * @param {Object} day - Forecast day
+ * @returns {Object} Forecast day of the next date
+ */
+function getNextDay(day) {
+    const nextDay = deepClone(day);
+    const [datePart] = nextDay.predict_date.split(' ');
+    const [y, m, d] = datePart.split('-').map(Number);
+    const newDate = new Date(y, m - 1, d);
+
+    newDate.setDate(newDate.getDate() + 1);
+
+    const nextY = newDate.getFullYear();
+    const nextM = String(newDate.getMonth() + 1).padStart(2, '0');
+    const nextD = String(newDate.getDate()).padStart(2, '0');
+
+    nextDay.predict_date = `${nextY}-${nextM}-${nextD} 00:00:00`;
+    nextDay.sunrise = generateSunTime(newDate, true);
+    nextDay.sunset = generateSunTime(newDate, false);
+    nextDay.moonrise = generateMoonTime(newDate, true);
+    nextDay.moonset = generateMoonTime(newDate, false);
+    nextDay.moonphase = getMoonPhaseName(newDate);
+    return nextDay;
 }
 
 /**
@@ -695,7 +725,7 @@ function buildWeatherResponse(forecastJsonStr) {
     }
 
     const realDays = [];
-    const dates = Object.keys(dailyMap).slice(0, 6);
+    const dates = Object.keys(dailyMap).slice(0, FORECAST_DAYS);
     const dailyExtremes = getDailyExtremeTimes(dailyMap);
 
     dates.forEach((dateStr) => {
@@ -756,38 +786,14 @@ function buildWeatherResponse(forecastJsonStr) {
         });
     });
 
-    const forecastList = [
-        deepClone(realDays[0]),
-        deepClone(realDays[0]),
-        deepClone(realDays[1]),
-        deepClone(realDays[2]),
-        deepClone(realDays[3]),
-        deepClone(realDays[4]),
-        deepClone(realDays[5]),
-    ];
+    // 40 forecast slots of 3 hours span 6 dates, or only 5 when the first slot starts the day
+    while (realDays.length > 0 && realDays.length < FORECAST_DAYS) {
+        realDays.push(getNextDay(realDays[realDays.length - 1]));
+    }
 
-    const lastDay = deepClone(realDays[5]);
-
-    if (lastDay) {
-        const [datePart] = lastDay.predict_date.split(' ');
-        const [y, m, d] = datePart.split('-').map(Number);
-        const newDate = new Date(y, m - 1, d);
-
-        newDate.setDate(newDate.getDate() + 1);
-
-        const nextY = newDate.getFullYear();
-        const nextM = String(newDate.getMonth() + 1).padStart(2, '0');
-        const nextD = String(newDate.getDate()).padStart(2, '0');
-        const nextDateStr = `${nextY}-${nextM}-${nextD} 00:00:00`;
-
-        lastDay.predict_date = nextDateStr;
-        lastDay.sunrise = generateSunTime(newDate, true);
-        lastDay.sunset = generateSunTime(newDate, false);
-        lastDay.moonrise = generateMoonTime(newDate, true);
-        lastDay.moonset = generateMoonTime(newDate, false);
-        lastDay.moonphase = getMoonPhaseName(newDate);
-
-        forecastList.push(lastDay);
+    const forecastList = [deepClone(realDays[0]), ...realDays.map(deepClone)];
+    if (realDays.length > 0) {
+        forecastList.push(getNextDay(realDays[realDays.length - 1]));
     }
 
     const liveWether = forecastList[0];
