@@ -109,11 +109,11 @@ function bindViewHook() {
                 getFieldValue(this, 'srcMediaBean').getMediaEnum(),
                 MediaEnum
             );
-            const mediaEnumName = mediaEnum.toString();
+            const mediaEnumName = mediaEnum.name();
 
-            if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) {
-                return;
-            }
+                        if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) {
+                                        return;
+                                    }
 
             const drawable = iconDrawables[mediaEnumName];
             const binding = getFieldValue(this, 'binding');
@@ -144,9 +144,9 @@ function isMediaFocusHook() {
                 .call(this, mediaEnum, audioPolicyInfo);
         }
         try {
-            const mediaName = mediaEnum.toString();
+            const mediaName = mediaEnum.name();
 
-            if (!Object.prototype.hasOwnProperty.call(mediaEnums, mediaName)) {
+                        if (!Object.prototype.hasOwnProperty.call(mediaEnums, mediaName)) {
                 return this.isMediaFocus
                     .overload(MediaEnum.$className, 'com.qinggan.audiopolicy.AudioPolicyInfo')
                     .call(this, mediaEnum, audioPolicyInfo);
@@ -185,9 +185,9 @@ function openPageHook() {
     ).implementation = function (mediaResEnum) {
         try {
             const mediaEnum = Java.cast(getFieldValue(mediaResEnum, 'mediaEnum'), MediaEnum);
-            const mediaEnumName = mediaEnum.toString();
+            const mediaEnumName = mediaEnum.name();
 
-            if (!Object.prototype.hasOwnProperty.call(mediaEnums, mediaEnumName)) {
+                        if (!Object.prototype.hasOwnProperty.call(mediaEnums, mediaEnumName)) {
                 this.openPage
                     .overload('com.qingang.asgard.media.general.src.MediaResEnum')
                     .call(this, mediaResEnum);
