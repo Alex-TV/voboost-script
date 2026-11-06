@@ -23,6 +23,9 @@ import {
     ALARM_LEVEL,
     ALARM_TYPE,
     CHINESE_WEATHER_TYPE,
+    RUSSIAN_DATE_PATTERN,
+    RUSSIAN_WEATHER_TYPE,
+    WEATHER_DATE_PATTERNS,
     WIND_DIRECTIONS,
     WIND_DIRECTIONS_DEFAULT,
 } from './weather-widget-const.js';
@@ -372,6 +375,28 @@ function convertWeatherIdToLauncherCode(owId) {
  */
 function getChineseWeatherName(main) {
     return CHINESE_WEATHER_TYPE[main] || main;
+}
+
+/**
+ * Weather name for the launcher "EN" fields: the launcher shows weather_EN for any non-Chinese
+ * locale, and OpenWeatherMap "main" is always English.
+ *
+ * @param {string} main - OpenWeatherMap weather main (e.g. "Rain")
+ * @param {string} lang - User language: "en", "ru" or "cn"
+ * @returns {string} Weather name in the user's language (English if unknown)
+ */
+function getDisplayWeatherName(main, lang) {
+    return lang === 'ru' ? RUSSIAN_WEATHER_TYPE[main] || main : main;
+}
+
+/**
+ * Capitalizes the first letter ("пятница" -> "Пятница").
+ *
+ * @param {string} text - Text
+ * @returns {string} Text with the first letter in upper case
+ */
+function capitalize(text) {
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
 }
 
 function getMoonPhaseName(date) {
@@ -748,10 +773,10 @@ function buildWeatherResponse(forecastJsonStr) {
             night_temp: nightTemp.toString(),
             day_weather: convertWeatherIdToLauncherCode(dayWeather.id),
             day_weatherCN: getChineseWeatherName(dayWeatherEN),
-            day_weatherEN: dayWeatherEN,
+            day_weatherEN: getDisplayWeatherName(dayWeatherEN, getUserLanguage()),
             night_weather: convertWeatherIdToLauncherCode(nightWeather.id),
             night_weatherCN: getChineseWeatherName(nightWeatherEN),
-            night_weatherEN: nightWeatherEN,
+            night_weatherEN: getDisplayWeatherName(nightWeatherEN, getUserLanguage()),
 
             day_wind_direct: dayWind.dir,
             day_wind_direct_cn: dayWind.cn,
@@ -1050,6 +1075,46 @@ function init() {
     }
 }
 
+/**
+ * Weather card date in Russian. The date is a TextClock with the weather_date_formatter format, it
+ * follows the system locale (English on this firmware). TextClock formats its text with
+ * DateFormat.format(pattern, calendar): for the weather date pattern the date is formatted in
+ * Russian, other patterns are not changed. (TextClock.onTimeChanged cannot be hooked: the call is
+ * compiled into the framework directly.)
+ */
+function installDateHook() {
+    try {
+        const DateFormat = Java.use('android.text.format.DateFormat');
+        const SimpleDateFormat = Java.use('java.text.SimpleDateFormat');
+        const Locale = Java.use('java.util.Locale');
+        const JavaString = Java.use('java.lang.String');
+        const StringBuffer = Java.use('java.lang.StringBuffer');
+        const FieldPosition = Java.use('java.text.FieldPosition');
+        const ru = Locale.$new('ru', 'RU');
+
+        const format = DateFormat.format.overload('java.lang.CharSequence', 'java.util.Calendar');
+        format.implementation = function (pattern, calendar) {
+            if (pattern === null || !WEATHER_DATE_PATTERNS.includes(pattern.toString())) {
+                return format.call(this, pattern, calendar);
+            }
+            try {
+                const russian = SimpleDateFormat.$new(RUSSIAN_DATE_PATTERN, ru);
+                const text = russian.format
+                    .overload('java.util.Date', 'java.lang.StringBuffer', 'java.text.FieldPosition')
+                    .call(russian, calendar.getTime(), StringBuffer.$new(), FieldPosition.$new(0))
+                    .toString();
+                return JavaString.$new(capitalize(text));
+            } catch (e) {
+                logger.error(`${ERROR.DATE_HOOK} ${e.message}`);
+                return format.call(this, pattern, calendar);
+            }
+        };
+        logger.info(INFO.DATE_HOOK);
+    } catch (e) {
+        logger.error(`${ERROR.DATE_HOOK} ${e.message}`);
+    }
+}
+
 function main() {
     logger.info(INFO.STARTING);
 
@@ -1067,6 +1132,10 @@ function main() {
 
     installRequestInterceptor();
 
+    if (getUserLanguage() === 'ru') {
+        installDateHook();
+    }
+
     logger.info(INFO.STARTED);
 }
 
@@ -1081,6 +1150,8 @@ export {
     deepClone,
     convertWeatherIdToLauncherCode,
     getChineseWeatherName,
+    getDisplayWeatherName,
+    capitalize,
     estimateAqiFromHumidity,
     getAqiLevel,
     estimatePm25FromWeatherData,

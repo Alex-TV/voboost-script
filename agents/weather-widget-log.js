@@ -3,6 +3,7 @@ export const INFO = {
     STARTED: 'Agent started',
     PROXYING_WEATHER: 'Proxying weather (async):',
     PROXYING_AQI: 'Proxying AQI request',
+    DATE_HOOK: 'Weather card date in Russian',
     PROXYING_GEOCODE: 'Proxying reverse geocode request',
 };
 
@@ -15,5 +16,6 @@ export const ERROR = {
     AQI: 'AQI proxy error:',
     GEOCODE: 'Geocode proxy error:',
     PROTOCOL: 'Failed to get Protocol',
+    DATE_HOOK: 'Weather card date hook error:',
     CONFIG_NOT_AVAILABLE: 'Weather config not available or missing api_key',
 };
