@@ -37,6 +37,47 @@ function hookPhoneNumberFormatter() {
 }
 
 /**
+ * Guards the PBAP download buffers against the UI-driven cache reload race.
+ *
+ * CacheCallDataManager.loadContactsFromDb() clears mContactCacheInfos before
+ * reading the (empty during sync) database. While a PBAP sync is running the
+ * UI calls it repeatedly, wiping contacts as they are fetched, so only a
+ * random tail survives into contactsinfo. Skipping the reload while syncing
+ * keeps the download buffer intact; after sync the normal path loads the
+ * freshly written database.
+ */
+function hookSyncCacheGuard() {
+    try {
+        const CacheClass = Java.use(
+            'com.qinggan.bluetoothphone.logic.manager.CacheCallDataManager'
+        );
+        const PbapClass = Java.use(
+            'com.qinggan.bluetoothphone.logic.manager.PbapProfileManager'
+        );
+
+        CacheClass.loadContactsFromDb.implementation = function () {
+            if (PbapClass.isSyncing()) {
+                logger.debug(DEBUG.CONTACT_LOAD_SKIPPED);
+                return;
+            }
+            this.loadContactsFromDb();
+        };
+
+        CacheClass.loadCallLogFromDb.implementation = function (mac) {
+            if (PbapClass.isSyncing()) {
+                logger.debug(DEBUG.CALLLOG_LOAD_SKIPPED);
+                return;
+            }
+            this.loadCallLogFromDb(mac);
+        };
+
+        logger.debug(DEBUG.SYNC_GUARD_INSTALLED);
+    } catch (error) {
+        logger.error(`${ERROR.SYNC_GUARD} ${error.message}`);
+    }
+}
+
+/**
  * Triggers synchronization of the contact cache by calling the PBAP profile
  * manager's startSync method. This ensures contact information is refreshed
  * after phone number formatting changes.
@@ -67,6 +108,7 @@ function main() {
     logger.info(INFO.STARTING);
 
     hookPhoneNumberFormatter();
+    hookSyncCacheGuard();
     syncContactCache();
 
     logger.info(INFO.STARTED);
