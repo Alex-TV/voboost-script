@@ -7,12 +7,17 @@ import {
     saveUserConfig,
     loadUserConfig,
     initDefaultUser,
-    createFakeJWT,
     generateAuthTokens,
-    getAndroidContext,
+    //getAndroidContext,
     scheduleOnMainThreadSafe,
     parseJWTToken,
 } from '../lib/utils.js';
+
+export const AGENT_META = {
+    id: 'tsp-service',
+    process: 'com.qinggan.app.launcher',
+    boot: false,
+};
 
 const ACCOUNT_INFO_PATH = '/private/configs/token/accountInfo';
 
@@ -31,70 +36,68 @@ let Data = null;
 let BufferedReader = null;
 let FileReader = null;
 
-let context = null;
-
 /**
  * Gets account data of the currently active user by reading /private/configs/token/accountInfo file directly
  * Returns full user object with uid, aid, mobilePhone, nickName or null for guest users
  * @returns {{uid: number, aid: string, mobilePhone: string, nickName: string}|null} User data or null if not found/guest
  */
-function getCurrentAccountData() {
-    try {
-        const fileReader = FileReader.$new(ACCOUNT_INFO_PATH);
-        const bufferedReader = BufferedReader.$new(fileReader);
+// function getCurrentAccountData() {
+//     try {
+//         const fileReader = FileReader.$new(ACCOUNT_INFO_PATH);
+//         const bufferedReader = BufferedReader.$new(fileReader);
 
-        let line;
-        let accountId = null;
-        let uid = 0;
+//         let line;
+//         let accountId = null;
+//         let uid = 0;
 
-        while ((line = bufferedReader.readLine()) !== null) {
-            if (line.length === 0) {
-                continue;
-            }
+//         while ((line = bufferedReader.readLine()) !== null) {
+//             if (line.length === 0) {
+//                 continue;
+//             }
 
-            // Parse format: name%number%isOwner%accountId%userid
-            const parts = line.split('%');
+//             // Parse format: name%number%isOwner%accountId%userid
+//             const parts = line.split('%');
 
-            // Account ID is at index length-2, uid is last
-            if (parts.length >= 4) {
-                accountId = parts[parts.length - 2];
-                uid = parseInt(parts[parts.length - 1], 10);
-                break;
-            }
-        }
+//             // Account ID is at index length-2, uid is last
+//             if (parts.length >= 4) {
+//                 accountId = parts[parts.length - 2];
+//                 uid = parseInt(parts[parts.length - 1], 10);
+//                 break;
+//             }
+//         }
 
-        bufferedReader.close();
+//         bufferedReader.close();
 
-        if (accountId && accountId.length > 0) {
-            // Try to find user data from JSON files to get mobilePhone and nickName
-            const userData = findUserByUID(uid, logger);
+//         if (accountId && accountId.length > 0) {
+//             // Try to find user data from JSON files to get mobilePhone and nickName
+//             const userData = findUserByUID(uid, logger);
 
-            let mobilePhone = '+79000000000';
-            let nickName = 'User';
+//             let mobilePhone = '+79000000000';
+//             let nickName = 'User';
 
-            if (userData) {
-                mobilePhone = userData.qr_mobile || userData.number || mobilePhone;
-                nickName = userData.qr_nick || userData.name || nickName;
-            }
+//             if (userData) {
+//                 mobilePhone = userData.qr_mobile || userData.number || mobilePhone;
+//                 nickName = userData.qr_nick || userData.name || nickName;
+//             }
 
-            logger.debug(DEBUG.ACCOUNT_ID_FROM_FILE + accountId + ', uid=' + uid);
-            return {
-                uid: uid,
-                aid: accountId,
-                mobilePhone: mobilePhone,
-                nickName: nickName
-            };
-        }
+//             logger.debug(DEBUG.ACCOUNT_ID_FROM_FILE + accountId + ', uid=' + uid);
+//             return {
+//                 uid: uid,
+//                 aid: accountId,
+//                 mobilePhone: mobilePhone,
+//                 nickName: nickName
+//             };
+//         }
 
-        logger.debug(DEBUG.ACCOUNT_ID_NOT_FOUND);
-        return null;
+//         logger.debug(DEBUG.ACCOUNT_ID_NOT_FOUND);
+//         return null;
 
-    } catch (e) {
-        logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getCurrentAccountData: ' + e.message);
-        logger.error(e.stack);
-        return null;
-    }
-}
+//     } catch (e) {
+//         logger.error(ERROR.SETTINGS_LOAD_FAILED + 'getCurrentAccountData: ' + e.message);
+//         logger.error(e.stack);
+//         return null;
+//     }
+// }
 
 /**
  * Gets the account ID of the currently active user by reading /private/configs/token/accountInfo file directly
@@ -156,7 +159,7 @@ function initializeDefaultUser() {
             saveUserConfig('1', defaultUserData, logger);
             logger.info(INFO.DEFAULT_USER_INIT);
         } else {
-            logger.error(ERROR.DEFAULT_USER_LOAD_FAILED + DEFAULT_USER_FILE);
+            logger.error(ERROR.DEFAULT_USER_LOAD_FAILED);
         }
     } catch (e) {
         logger.error(ERROR.HOOK_FAILED + e.message);
@@ -185,7 +188,7 @@ function createBaseBeanSuccess() {
  * @param {Object} [customLogger] - Optional custom logger instance
  * @returns {Object} New user data object
  */
-function createNewUserFromTemplate(phoneNumber, defaultUserData, customLogger = null) {
+function createNewUserFromTemplate(phoneNumber, defaultUserData) {
     try {
         // Generate unique UID (increment from existing users)
         const javaFile = Java.use('java.io.File');
@@ -200,7 +203,7 @@ function createNewUserFromTemplate(phoneNumber, defaultUserData, customLogger = 
                 if (match) {
                     const userId = parseInt(match[1], 10);
                     // Find max UID from existing users
-                    const userData = loadUserConfig('' + userId, log);
+                    const userData = loadUserConfig('' + userId, logger);
                     if (userData && userData.qr_uid) {
                         maxUid = Math.max(maxUid, userData.qr_uid);
                     }
@@ -262,7 +265,7 @@ function createNewUserFromTemplate(phoneNumber, defaultUserData, customLogger = 
  * @param {Object} [customLogger] - Optional custom logger instance
  * @returns {Object|null} User data object if found, null otherwise
  */
-function findUserByPhone(phoneNumber, customLogger = null) {
+function findUserByPhone(phoneNumber) {
     try {
         const javaFile = Java.use('java.io.File');
         const dir = javaFile.$new(USER_CONFIG_DIR);
@@ -293,7 +296,7 @@ function findUserByPhone(phoneNumber, customLogger = null) {
                 continue;
             }
 
-            const userData = loadUserConfig(userId, log);
+            const userData = loadUserConfig(userId, logger);
             if (!userData) {
                 continue;
             }
@@ -1381,68 +1384,68 @@ function hookEigenvalueLoginWithTencentFaceId() {
     }
 }
 
-function traceAllTspManagerMethods() {
-    try {
-        const TspManager = Java.use('com.qinggan.tsp.TspManager');
-        const methods = TspManager.class.getDeclaredMethods();
-        let hookedCount = 0;
+// function traceAllTspManagerMethods() {
+//     try {
+//         const TspManager = Java.use('com.qinggan.tsp.TspManager');
+//         const methods = TspManager.class.getDeclaredMethods();
+//         let hookedCount = 0;
 
-        logger.debug('[TRACE] Начинаю трассировку всех методов TspManager...');
+//         logger.debug('[TRACE] Начинаю трассировку всех методов TspManager...');
 
-        for (let i = 0; i < methods.length; i++) {
-            const m = methods[i];
-            const methodName = m.getName();
+//         for (let i = 0; i < methods.length; i++) {
+//             const m = methods[i];
+//             const methodName = m.getName();
 
-            // Пропускаем системные и шумные методы
-            if (methodName.startsWith('$') || methodName === 'class' ||
-                methodName === 'wait' || methodName === 'notify' ||
-                methodName === 'hashCode' || methodName === 'equals' || methodName === 'toString') {
-                continue;
-            }
+//             // Пропускаем системные и шумные методы
+//             if (methodName.startsWith('$') || methodName === 'class' ||
+//                 methodName === 'wait' || methodName === 'notify' ||
+//                 methodName === 'hashCode' || methodName === 'equals' || methodName === 'toString') {
+//                 continue;
+//             }
 
-            try {
-                const overloads = TspManager[methodName].overloads;
-                for (let j = 0; j < overloads.length; j++) {
-                    overloads[j].implementation = function () {
-                        try {
-                            // БЕЗОПАСНОЕ преобразование аргументов в строку
-                            const args = [];
-                            for (let k = 0; k < arguments.length; k++) {
-                                let argStr = 'null';
-                                if (arguments[k] !== null && arguments[k] !== undefined) {
-                                    try {
-                                        argStr = arguments[k].toString();
-                                    } catch (e) {
-                                        // Если toString() падает, берем имя класса Frida
-                                        argStr = '[Object: ' + (arguments[k].$className || 'Unknown') + ']';
-                                    }
-                                }
-                                args.push(argStr);
-                            }
-                            logger.debug(`[TRACE] >>> ВЫЗОВ: ${methodName}(${args.join(', ')})`);
-                        } catch (logError) {
-                            logger.error(`[TRACE] Ошибка логирования в ${methodName}: ${logError.message}`);
-                        }
+//             try {
+//                 const overloads = TspManager[methodName].overloads;
+//                 for (let j = 0; j < overloads.length; j++) {
+//                     overloads[j].implementation = function () {
+//                         try {
+//                             // БЕЗОПАСНОЕ преобразование аргументов в строку
+//                             const args = [];
+//                             for (let k = 0; k < arguments.length; k++) {
+//                                 let argStr = 'null';
+//                                 if (arguments[k] !== null && arguments[k] !== undefined) {
+//                                     try {
+//                                         argStr = arguments[k].toString();
+//                                     } catch (e) {
+//                                         // Если toString() падает, берем имя класса Frida
+//                                         argStr = '[Object: ' + (arguments[k].$className || 'Unknown') + ']';
+//                                     }
+//                                 }
+//                                 args.push(argStr);
+//                             }
+//                             logger.debug(`[TRACE] >>> ВЫЗОВ: ${methodName}(${args.join(', ')})`);
+//                         } catch (logError) {
+//                             logger.error(`[TRACE] Ошибка логирования в ${methodName}: ${logError.message}`);
+//                         }
 
-                        // БЕЗОПАСНЫЙ вызов оригинального метода
-                        try {
-                            return overloads[j].apply(this, arguments);
-                        } catch (applyError) {
-                            logger.error(`[TRACE] Ошибка выполнения оригинала ${methodName}: ${applyError.message}`);
-                            throw applyError; // Пробрасываем ошибку дальше, чтобы приложение знало
-                        }
-                    };
-                    hookedCount++;
-                }
-            } catch (e) {
-                // Игнорируем методы, которые нельзя перехватить стандартным способом
-            }
-        }
-        logger.info(`[TRACE] Успешно перехвачено ${hookedCount} методов TspManager`);
-    } catch (e) {
-        logger.error(`[TRACE] Глобальная ошибка при трассировке TspManager: ${e.message}`);
-    }
-}
+//                         // БЕЗОПАСНЫЙ вызов оригинального метода
+//                         try {
+//                             return overloads[j].apply(this, arguments);
+//                         } catch (applyError) {
+//                             logger.error(`[TRACE] Ошибка выполнения оригинала ${methodName}: ${applyError.message}`);
+//                             throw applyError; // Пробрасываем ошибку дальше, чтобы приложение знало
+//                         }
+//                     };
+//                     hookedCount++;
+//                 }
+//             } catch (e) {
+//                 // Игнорируем методы, которые нельзя перехватить стандартным способом
+//             }
+//         }
+//         logger.info(`[TRACE] Успешно перехвачено ${hookedCount} методов TspManager`);
+//     } catch (e) {
+//         logger.error(`[TRACE] Глобальная ошибка при трассировке TspManager: ${e.message}`);
+//     }
+// }
 
 function init() {
     TspManager = Java.use('com.qinggan.tsp.TspManager');
@@ -1458,7 +1461,7 @@ function init() {
     BufferedReader = Java.use('java.io.BufferedReader');
     FileReader = Java.use('java.io.FileReader');
 
-    context = getAndroidContext(logger);
+    //context = getAndroidContext(logger);
     // Initialize default user first
     initializeDefaultUser();
 }

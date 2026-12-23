@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Login process (com.qinggan.app.login): local user data management.
  *
  * This part keeps the local store in sync with Login's Room DB and lets users be managed from a PC
@@ -26,6 +26,12 @@ import {
     importUsers,
     listUsers,
 } from '../lib/local-user-manager.js';
+
+export const AGENT_META = {
+    id: 'user',
+    process: 'com.qinggan.app.launcher',
+    boot: false,
+};
 
 const logger = new Logger('user-mod');
 
