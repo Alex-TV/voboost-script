@@ -30,6 +30,15 @@ let iconDrawables = null;
 let config = null;
 let languageConfig = null;
 
+// Stock card gets progress of WECAR_FLOW only from Tencent session events,
+// so for a replaced app it is taken from the app MediaSession
+const PROGRESS_INTERVAL_MS = 1000;
+const STATE_PLAYING = 3;
+const METADATA_KEY_DURATION = 'android.media.metadata.DURATION';
+const VIEW_GONE = 8;
+
+let mediaCardView = null;
+
 function changeMediaEnum() {
     for (let service of mediaServices) {
         if (!Object.prototype.hasOwnProperty.call(config.media, service.name)) continue;
@@ -176,7 +185,7 @@ function changeTabIcon() {
                 );
 
                 const mediaEnum = Java.cast(mediaBeanInter.getMediaEnum(), MediaEnum);
-                const mediaEnumName = mediaEnum.toString();
+                const mediaEnumName = mediaEnum.name();
 
                 if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
 
@@ -204,7 +213,7 @@ function bindViewHook() {
             const mediaBeanInter = Java.cast(getFieldValue(this, 'mediaBean'), MediaBeanInter);
 
             const mediaEnum = Java.cast(mediaBeanInter.getMediaEnum(), MediaEnum);
-            const mediaEnumName = mediaEnum.toString();
+            const mediaEnumName = mediaEnum.name();
 
             if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
 
@@ -224,32 +233,56 @@ function bindViewHook() {
     };
 }
 
+function applyCardTitle(view, mediaEnum) {
+    const mediaEnumName = mediaEnum.name();
+
+    if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
+
+    const drawable = iconDrawables[mediaEnumName];
+
+    const textView = getFieldValue(getFieldValue(view, 'binding'), 'tvMediaName');
+    const imageView = getFieldValue(getFieldValue(view, 'binding'), 'mediaIcon');
+
+    textView.setText.overload('java.lang.CharSequence').call(textView, drawable.name);
+    imageView.setImageDrawable
+        .overload('android.graphics.drawable.Drawable')
+        .call(imageView, drawable.icon);
+}
+
 function updateTitleUIHook() {
     BigMediaView97cV2.updateTitleUI.implementation = function (mediaBeanInter) {
         try {
             this.updateTitleUI.call(this, mediaBeanInter);
+            rememberCardView(this);
 
             if (mediaBeanInter === null) return;
 
-            const mediaEnum = Java.cast(mediaBeanInter.getMediaEnum(), MediaEnum);
-            const mediaEnumName = mediaEnum.toString();
-
-            if (!Object.prototype.hasOwnProperty.call(iconDrawables, mediaEnumName)) return;
-
-            const drawable = iconDrawables[mediaEnumName];
-
-            const textView = getFieldValue(getFieldValue(this, 'binding'), 'tvMediaName');
-            const imageView = getFieldValue(getFieldValue(this, 'binding'), 'mediaIcon');
-
-            textView.setText.overload('java.lang.CharSequence').call(textView, drawable.name);
-            imageView.setImageDrawable
-                .overload('android.graphics.drawable.Drawable')
-                .call(imageView, drawable.icon);
+            applyCardTitle(this, Java.cast(mediaBeanInter.getMediaEnum(), MediaEnum));
         } catch (e) {
-            logger.error(`${ERROR.UPDATE_TITLE_ERROR} ${e.message}`);
+            logger.error(`${ERROR.UPDATE_TITLE} ${e.message}`);
             logger.error(e.stack);
         }
     };
+}
+
+// The card shows its title before the agent is injected, so the stock name stays until the source changes
+function changeCardTitle() {
+    Java.choose(BigMediaView97cV2.$className, {
+        onMatch: function (instance) {
+            try {
+                rememberCardView(instance);
+
+                const mediaEnum = getFieldValue(instance, 'mediaInfoHelper').getCurMediaEnum();
+                if (mediaEnum === null) return;
+
+                applyCardTitle(instance, mediaEnum);
+            } catch (e) {
+                logger.error(`${ERROR.UPDATE_TITLE} ${e.message}`);
+                logger.error(e.stack);
+            }
+        },
+        onComplete: function () {},
+    });
 }
 
 function openMediaPageHook() {
@@ -257,7 +290,7 @@ function openMediaPageHook() {
 
     BigMediaView97cV2.openMediaPage.implementation = function () {
         const curMediaEnum = getFieldValue(this, 'mediaInfoHelper').getCurMediaEnum();
-        const mediaEnumName = curMediaEnum.toString();
+        const mediaEnumName = curMediaEnum.name();
 
         if (!Object.prototype.hasOwnProperty.call(config.media, mediaEnumName)) {
             this.openMediaPage.call(this);
@@ -293,7 +326,7 @@ function getStartIntentHook() {
     const MediaJumpUtils = Java.use('com.qinggan.media.helper.app.MediaJumpUtils');
 
     MediaJumpUtils.getStartIntent.implementation = function (mediaEnum) {
-        const mediaEnumName = mediaEnum.toString();
+        const mediaEnumName = mediaEnum.name();
 
         if (!Object.prototype.hasOwnProperty.call(config.media, mediaEnumName)) {
             return this.getStartIntent.call(this, mediaEnum);
@@ -335,7 +368,7 @@ function isMediaFocusHook() {
                 .call(this, mediaEnum, audioPolicyInfo);
         }
         try {
-            const mediaName = mediaEnum.toString();
+            const mediaName = mediaEnum.name();
 
             for (let service of mediaServices) {
                 if (!service.enable) continue;
@@ -355,11 +388,110 @@ function isMediaFocusHook() {
     };
 }
 
+/**
+ * Playback position now, extrapolated from the last PlaybackState update
+ * @param {Object} state - position, updateTime, speed, playing
+ * @param {number} now - SystemClock.elapsedRealtime
+ * @param {number} durationMs - Track length
+ * @returns {number} Position in milliseconds within the track
+ */
+export function currentPosition(state, now, durationMs) {
+    let position = state.position;
+    if (state.playing && state.updateTime > 0) {
+        position += (now - state.updateTime) * state.speed;
+    }
+    return Math.max(0, Math.min(Math.floor(position), durationMs));
+}
+
+function isServiceEnabled(mediaEnum) {
+    return mediaServices.some((service) => service.enable && mediaEnum.equals(service.media));
+}
+
+function getMediaController(mediaEnum) {
+    const MediaManager = Java.use('com.qinggan.app.mediaCentre.MediaManager');
+    const control = MediaManager.getInstance().getMediaControl(mediaEnum, false, null);
+    if (control === null) return null;
+
+    const helper = control.getMediaBrowserHelper();
+    return helper === null ? null : helper.getMediaController();
+}
+
+function updateProgress() {
+    try {
+        const view = mediaCardView;
+        if (view === null || !view.isShown()) return;
+
+        const progressHelper = getFieldValue(view, 'mediaProgressHelper');
+        const mediaEnum = progressHelper.getCurMediaEnum();
+        if (mediaEnum === null || !isServiceEnabled(mediaEnum)) return;
+
+        const controller = getMediaController(mediaEnum);
+        if (controller === null) return;
+
+        const state = controller.getPlaybackState();
+        const metadata = controller.getMetadata();
+        if (state === null || metadata === null) return;
+
+        const durationMs = Number(metadata.getLong(METADATA_KEY_DURATION));
+        if (durationMs <= 0) return;
+
+        const SystemClock = Java.use('android.os.SystemClock');
+        const position = currentPosition(
+            {
+                position: Number(state.getPosition()),
+                updateTime: Number(state.getLastPositionUpdateTime()),
+                speed: state.getPlaybackSpeed(),
+                playing: state.getState() === STATE_PLAYING,
+            },
+            Number(SystemClock.elapsedRealtime()),
+            durationMs
+        );
+
+        // Same call as for Tencent progress events
+        progressHelper.updateProgress
+            .overload('int', 'int')
+            .call(progressHelper, position, durationMs);
+    } catch (e) {
+        logger.error(`${ERROR.PROGRESS} ${e.message}`);
+    }
+}
+
+function startProgressTimer() {
+    setInterval(() => scheduleOnMainThreadSafe(updateProgress, logger), PROGRESS_INTERVAL_MS);
+}
+
+// The card is created before the agent is injected, so it is taken from its first update
+function rememberCardView(view) {
+    if (mediaCardView === null || !view.equals(mediaCardView)) {
+        mediaCardView = Java.retain(view);
+    }
+}
+
+// Lyrics of a replaced app are not available, so the LRC button is hidden like for other sources
+function updateIvLrcHook() {
+    BigMediaView97cV2.updateIvLrc.implementation = function (mediaEnum, qinMediaInfo) {
+        this.updateIvLrc(mediaEnum, qinMediaInfo);
+
+        try {
+            rememberCardView(this);
+
+            if (mediaEnum === null || !mediaEnum.equals(WECAR_FLOW)) return;
+            if (!isServiceEnabled(WECAR_FLOW)) return;
+
+            this.hideLrc();
+            getFieldValue(getFieldValue(this, 'binding'), 'ivLrc').setVisibility(VIEW_GONE);
+        } catch (e) {
+            logger.error(`${ERROR.LRC_HOOK} ${e.message}`);
+        }
+    };
+}
+
 function init() {
     MediaBeanInter = Java.use('com.pateo.voyah.mediaCard.home.inter.MediaBeanInter');
     MediaTabHolder = Java.use(
         'com.pateo.voyah.mediaCard.home.view.mediaTab97c.MediaTabAdapter97c$MediaTabHolder'
     );
+    // Media sources are looked up by name(): toString() prints all the fields since firmware 7.3.1
     MediaEnum = Java.use('com.qinggan.media.helper.MediaEnum');
     BigMediaView97cV2 = Java.use('com.pateo.voyah.mediaCard.home.h97cV2.BigMediaView97cV2');
 
@@ -400,12 +532,16 @@ function main() {
 
     scheduleOnMainThreadSafe(reconnectMedia, logger);
     scheduleOnMainThreadSafe(changeTabIcon, logger);
+    scheduleOnMainThreadSafe(changeCardTitle, logger);
 
     bindViewHook();
     updateTitleUIHook();
     openMediaPageHook();
     getStartIntentHook();
     isMediaFocusHook();
+
+    updateIvLrcHook();
+    startProgressTimer();
 
     logger.info(INFO.STARTED);
 }

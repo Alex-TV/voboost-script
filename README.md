@@ -28,6 +28,39 @@ import { LANGUAGE_CONFIG_PATH, LoadTextFile } from './utils.js';
 require('./utils.js');
 ```
 
+## Shared Utilities (lib/utils.js)
+
+Common utilities available for all agents via ES6 imports:
+
+### User Management
+- `saveUserConfig(userId, userData, logger)` - Save user data to `/private/configs/{userId}.json`
+- `loadUserConfig(userId, logger)` - Load user data from JSON file
+- `initDefaultUser(logger)` - Load default user template from resource file
+- `generateAuthTokens(uid, aid)` - Generate JWT access/refresh tokens with TokenUserInfo payload
+
+### Token Parser Utilities
+- `parseJWTToken(token, logger)` - Parse JWT token and extract user info (uid, aid, exp, etc.)
+- `isAccessTokenExpired(accessToken, logger)` - Check if access token is expired (with 5min buffer)
+
+**Note:** Frida automatically caches classes loaded via `Java.use()`, so repeated calls to load the same class are efficient.
+
+### Android Context
+- `getAndroidContext(logger)` - Get application context using ActivityThread (recommended approach)
+- `scheduleOnMainThreadSafe(fn, logger)` - Schedule function on main thread with test environment fallback
+
+### Configuration Loading
+- `loadConfig(defaultPath, logger)` - Load and parse JSON config from file or parameters
+- `getConfig(defaultPath)` - Get raw config content as string
+
+### Helper Functions
+- `createFakeJWT(payloadObj)` - Create fake JWT token (header.payload.signature)
+- `setFieldValue(obj, fieldName, value)` / `getFieldValue(obj, fieldName)` - Safe field access with .value fallback
+- `registerClassSafe(classConfig, fallbackClassName, logger)` - Register class with test environment fallback
+
+### Agent Lifecycle
+- `runAgent(main)` - Setup rpc.exports.init() and start agent in Java.perform()
+- `setRpcParams(params)` / `getRpcParams()` - Manage parameters from frida-inject --parameters
+
 ## Commands
 
 ```bash
@@ -42,11 +75,27 @@ npm run lint     # Fix all JS/MJS files with ESLint + Prettier
 - **adas-activation-mod-agent.js** - Controls ADAS activation
 - **app-launcher-mod-agent.js** - Adds third-party apps to main launcher and navbar
 - **app-multi-display-agent.js** - Allows moving apps between screens
-- **app-viewport-mod-agent.js** - Scales and positions apps
+- **app-viewport-mod-agent.js** - Scales and positions apps on the head unit screens; on the cluster displays (`Cluster-*`) the app gets the whole display
+  unless the app config has `"cluster": {"bounds": [left, top, right, bottom], "scale": 1.0, "dpi": 160}`
+  (the config is reread on every display change, so it can be tuned without a reboot). Settings are applied again
+  when the app moves to another display (the firmware part of `ActivityRecord.onDisplayChanged` throws on moves;
+  the exception is swallowed and the settings applied anyway) and when the head unit screen is lowered or raised
+  (broadcast `action.qg.layout.changed`, a 10 s check backs up missed events); the letterbox of the app is removed
+  on a display change (its touch interceptors stay on the old display). The map card display (`widget`) is kept
+  whole as well (optional `"widget": {"scale": 1.0, "dpi": 160}`). `"smallest_width": 720` fixes the smallest width
+  of the app on every display: Yandex Maps does not handle `smallestScreenSize` and is relaunched on moves between
+  the head unit (sw720dp), the cluster and the map card (sw576dp) otherwise. Details:
+  voboost-cluster-media `docs/CLUSTER.md`
+- **dock-mod-agent.js** - Helper of voboost-dock in `com.qinggan.systemui`: force-stops apps of `apps-config.json`
+  on `ru.voboost.dock.CLOSE_APP` (the dock cannot stop other apps; the climate panel the dock reads itself).
+  Details: voboost-dock `README.md`
 - **forced-ev-mod-agent.js** - Forces EV mode
 - **keyboard-lock-en-mod-agent.js** - Locks keyboard to English layout
 - **keyboard-ru-mod-agent.js** - Adds Russian keyboard support
 - **low-speed-sound-mod-agent.js** - Controls low speed sound
+- **map-widget-mod-agent.js** - Creates the "widget" virtual display on the launcher map card without Baidu Navi,
+  so voboost-cluster-media can put the minimized navigation app there; card tap goes to voboost-cluster-media.
+  Details: `docs/MEDIA_CARD_AND_MAP_WIDGET.md`
 - **media-source-mod-agent.js** - Modifies media sources
 - **media-window-mod-agent.js** - Controls media window behavior
 - **navbar-launcher-mod-agent.js** - Controls left navbar on main and multimedia screens

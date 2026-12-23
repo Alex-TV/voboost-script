@@ -16,4 +16,6 @@ export const ERROR = {
     GET_INTENT: 'getStartIntentHook error',
     MEDIA_FOCUS: 'isMediaFocusHook error',
     CONFIG_NOT_AVAILABLE: 'Media source config not available',
+    LRC_HOOK: 'updateIvLrcHook error:',
+    PROGRESS: 'Progress update error:',
 };

@@ -23,6 +23,9 @@ import {
     ALARM_LEVEL,
     ALARM_TYPE,
     CHINESE_WEATHER_TYPE,
+    RUSSIAN_DATE_PATTERN,
+    RUSSIAN_WEATHER_TYPE,
+    WEATHER_DATE_PATTERNS,
     WIND_DIRECTIONS,
     WIND_DIRECTIONS_DEFAULT,
 } from './weather-widget-const.js';
@@ -42,6 +45,9 @@ let Protocol = null;
 
 let config = null;
 let languageConfig = null;
+
+// Real forecast days sent to the launcher, one more is added after them
+const FORECAST_DAYS = 6;
 
 /**
  * Gets the user's preferred language from configuration.
@@ -187,6 +193,33 @@ function generateSunTime(date, isSunrise) {
  */
 function deepClone(obj) {
     return JSON.parse(JSON.stringify(obj));
+}
+
+/**
+ * Copy of a forecast day moved to the next date: the forecast has no data that far.
+ *
+ * @param {Object} day - Forecast day
+ * @returns {Object} Forecast day of the next date
+ */
+function getNextDay(day) {
+    const nextDay = deepClone(day);
+    const [datePart] = nextDay.predict_date.split(' ');
+    const [y, m, d] = datePart.split('-').map(Number);
+    const newDate = new Date(y, m - 1, d);
+
+    newDate.setDate(newDate.getDate() + 1);
+
+    const nextY = newDate.getFullYear();
+    const nextM = String(newDate.getMonth() + 1).padStart(2, '0');
+    const nextD = String(newDate.getDate()).padStart(2, '0');
+
+    nextDay.predict_date = `${nextY}-${nextM}-${nextD} 00:00:00`;
+    nextDay.sunrise = generateSunTime(newDate, true);
+    nextDay.sunset = generateSunTime(newDate, false);
+    nextDay.moonrise = generateMoonTime(newDate, true);
+    nextDay.moonset = generateMoonTime(newDate, false);
+    nextDay.moonphase = getMoonPhaseName(newDate);
+    return nextDay;
 }
 
 /**
@@ -342,6 +375,28 @@ function convertWeatherIdToLauncherCode(owId) {
  */
 function getChineseWeatherName(main) {
     return CHINESE_WEATHER_TYPE[main] || main;
+}
+
+/**
+ * Weather name for the launcher "EN" fields: the launcher shows weather_EN for any non-Chinese
+ * locale, and OpenWeatherMap "main" is always English.
+ *
+ * @param {string} main - OpenWeatherMap weather main (e.g. "Rain")
+ * @param {string} lang - User language: "en", "ru" or "cn"
+ * @returns {string} Weather name in the user's language (English if unknown)
+ */
+function getDisplayWeatherName(main, lang) {
+    return lang === 'ru' ? RUSSIAN_WEATHER_TYPE[main] || main : main;
+}
+
+/**
+ * Capitalizes the first letter ("пятница" -> "Пятница").
+ *
+ * @param {string} text - Text
+ * @returns {string} Text with the first letter in upper case
+ */
+function capitalize(text) {
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
 }
 
 function getMoonPhaseName(date) {
@@ -695,7 +750,7 @@ function buildWeatherResponse(forecastJsonStr) {
     }
 
     const realDays = [];
-    const dates = Object.keys(dailyMap).slice(0, 6);
+    const dates = Object.keys(dailyMap).slice(0, FORECAST_DAYS);
     const dailyExtremes = getDailyExtremeTimes(dailyMap);
 
     dates.forEach((dateStr) => {
@@ -718,10 +773,10 @@ function buildWeatherResponse(forecastJsonStr) {
             night_temp: nightTemp.toString(),
             day_weather: convertWeatherIdToLauncherCode(dayWeather.id),
             day_weatherCN: getChineseWeatherName(dayWeatherEN),
-            day_weatherEN: dayWeatherEN,
+            day_weatherEN: getDisplayWeatherName(dayWeatherEN, getUserLanguage()),
             night_weather: convertWeatherIdToLauncherCode(nightWeather.id),
             night_weatherCN: getChineseWeatherName(nightWeatherEN),
-            night_weatherEN: nightWeatherEN,
+            night_weatherEN: getDisplayWeatherName(nightWeatherEN, getUserLanguage()),
 
             day_wind_direct: dayWind.dir,
             day_wind_direct_cn: dayWind.cn,
@@ -756,38 +811,14 @@ function buildWeatherResponse(forecastJsonStr) {
         });
     });
 
-    const forecastList = [
-        deepClone(realDays[0]),
-        deepClone(realDays[0]),
-        deepClone(realDays[1]),
-        deepClone(realDays[2]),
-        deepClone(realDays[3]),
-        deepClone(realDays[4]),
-        deepClone(realDays[5]),
-    ];
+    // 40 forecast slots of 3 hours span 6 dates, or only 5 when the first slot starts the day
+    while (realDays.length > 0 && realDays.length < FORECAST_DAYS) {
+        realDays.push(getNextDay(realDays[realDays.length - 1]));
+    }
 
-    const lastDay = deepClone(realDays[5]);
-
-    if (lastDay) {
-        const [datePart] = lastDay.predict_date.split(' ');
-        const [y, m, d] = datePart.split('-').map(Number);
-        const newDate = new Date(y, m - 1, d);
-
-        newDate.setDate(newDate.getDate() + 1);
-
-        const nextY = newDate.getFullYear();
-        const nextM = String(newDate.getMonth() + 1).padStart(2, '0');
-        const nextD = String(newDate.getDate()).padStart(2, '0');
-        const nextDateStr = `${nextY}-${nextM}-${nextD} 00:00:00`;
-
-        lastDay.predict_date = nextDateStr;
-        lastDay.sunrise = generateSunTime(newDate, true);
-        lastDay.sunset = generateSunTime(newDate, false);
-        lastDay.moonrise = generateMoonTime(newDate, true);
-        lastDay.moonset = generateMoonTime(newDate, false);
-        lastDay.moonphase = getMoonPhaseName(newDate);
-
-        forecastList.push(lastDay);
+    const forecastList = [deepClone(realDays[0]), ...realDays.map(deepClone)];
+    if (realDays.length > 0) {
+        forecastList.push(getNextDay(realDays[realDays.length - 1]));
     }
 
     const liveWether = forecastList[0];
@@ -1044,6 +1075,46 @@ function init() {
     }
 }
 
+/**
+ * Weather card date in Russian. The date is a TextClock with the weather_date_formatter format, it
+ * follows the system locale (English on this firmware). TextClock formats its text with
+ * DateFormat.format(pattern, calendar): for the weather date pattern the date is formatted in
+ * Russian, other patterns are not changed. (TextClock.onTimeChanged cannot be hooked: the call is
+ * compiled into the framework directly.)
+ */
+function installDateHook() {
+    try {
+        const DateFormat = Java.use('android.text.format.DateFormat');
+        const SimpleDateFormat = Java.use('java.text.SimpleDateFormat');
+        const Locale = Java.use('java.util.Locale');
+        const JavaString = Java.use('java.lang.String');
+        const StringBuffer = Java.use('java.lang.StringBuffer');
+        const FieldPosition = Java.use('java.text.FieldPosition');
+        const ru = Locale.$new('ru', 'RU');
+
+        const format = DateFormat.format.overload('java.lang.CharSequence', 'java.util.Calendar');
+        format.implementation = function (pattern, calendar) {
+            if (pattern === null || !WEATHER_DATE_PATTERNS.includes(pattern.toString())) {
+                return format.call(this, pattern, calendar);
+            }
+            try {
+                const russian = SimpleDateFormat.$new(RUSSIAN_DATE_PATTERN, ru);
+                const text = russian.format
+                    .overload('java.util.Date', 'java.lang.StringBuffer', 'java.text.FieldPosition')
+                    .call(russian, calendar.getTime(), StringBuffer.$new(), FieldPosition.$new(0))
+                    .toString();
+                return JavaString.$new(capitalize(text));
+            } catch (e) {
+                logger.error(`${ERROR.DATE_HOOK} ${e.message}`);
+                return format.call(this, pattern, calendar);
+            }
+        };
+        logger.info(INFO.DATE_HOOK);
+    } catch (e) {
+        logger.error(`${ERROR.DATE_HOOK} ${e.message}`);
+    }
+}
+
 function main() {
     logger.info(INFO.STARTING);
 
@@ -1061,6 +1132,10 @@ function main() {
 
     installRequestInterceptor();
 
+    if (getUserLanguage() === 'ru') {
+        installDateHook();
+    }
+
     logger.info(INFO.STARTED);
 }
 
@@ -1075,6 +1150,8 @@ export {
     deepClone,
     convertWeatherIdToLauncherCode,
     getChineseWeatherName,
+    getDisplayWeatherName,
+    capitalize,
     estimateAqiFromHumidity,
     getAqiLevel,
     estimatePm25FromWeatherData,

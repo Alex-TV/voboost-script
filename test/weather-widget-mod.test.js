@@ -7,6 +7,8 @@ import {
     deepClone,
     convertWeatherIdToLauncherCode,
     getChineseWeatherName,
+    getDisplayWeatherName,
+    capitalize,
     estimateAqiFromHumidity,
     getAqiLevel,
     estimatePm25FromWeatherData,
@@ -139,6 +141,26 @@ test('getChineseWeatherName maps Clear', (t) => {
 test('getChineseWeatherName returns original for unknown', (t) => {
     const result = getChineseWeatherName('Unknown');
     t.is(result, 'Unknown');
+});
+
+// === Display Weather Name Tests ===
+test('getDisplayWeatherName translates to Russian', (t) => {
+    t.is(getDisplayWeatherName('Rain', 'ru'), 'Дождь');
+    t.is(getDisplayWeatherName('Clouds', 'ru'), 'Облачно');
+});
+
+test('getDisplayWeatherName keeps English for other languages', (t) => {
+    t.is(getDisplayWeatherName('Rain', 'en'), 'Rain');
+    t.is(getDisplayWeatherName('Rain', 'cn'), 'Rain');
+});
+
+test('getDisplayWeatherName returns original for unknown', (t) => {
+    t.is(getDisplayWeatherName('Unknown', 'ru'), 'Unknown');
+});
+
+test('capitalize upper-cases the first letter', (t) => {
+    t.is(capitalize('пятница, 6 ноября'), 'Пятница, 6 ноября');
+    t.is(capitalize(''), '');
 });
 
 // === AQI Estimation Tests ===

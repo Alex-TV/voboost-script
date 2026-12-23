@@ -23,6 +23,30 @@ export const CHINESE_WEATHER_TYPE = {
     Fog: '雾',
 };
 
+export const RUSSIAN_WEATHER_TYPE = {
+    Clear: 'Ясно',
+    Clouds: 'Облачно',
+    Rain: 'Дождь',
+    Drizzle: 'Морось',
+    Thunderstorm: 'Гроза',
+    Snow: 'Снег',
+    Mist: 'Дымка',
+    Fog: 'Туман',
+    Haze: 'Мгла',
+    Smoke: 'Дым',
+    Dust: 'Пыль',
+    Sand: 'Песок',
+    Ash: 'Пепел',
+    Squall: 'Шквал',
+    Tornado: 'Смерч',
+};
+
+/** Weather card date format (launcher resource weather_date_formatter, RuVoyah overlay changes the order) */
+export const WEATHER_DATE_PATTERNS = ['EEEE, MMM d', 'EEEE, d MMM'];
+
+/** Russian date on the weather card: "Пт, 6 ноября" (full weekday + month does not fit: "Воскресенье, 30 сентября") */
+export const RUSSIAN_DATE_PATTERN = 'EE, d MMMM';
+
 export const WIND_DIRECTIONS = [
     { en: 'N', ru: 'С', cn: '北风', dir: '8' },
     { en: 'NE', ru: 'СВ', cn: '东北风', dir: '1' },
